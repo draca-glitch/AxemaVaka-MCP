@@ -10,6 +10,10 @@ Unofficial. Not made by, endorsed by or supported by Axema, and it contains no c
 Axema. It talks to the same JSON API the Vaka web app itself uses, with an operator account
 you create for it in Vaka.
 
+This MCP does not infringe on VAKA Online, Axema's cloud service. It does not use VAKA
+Online, connect to it or replace it. It talks only to the web admin on your own controller,
+at the address you put in `VAKA_URL`, and nothing passes through Axema's servers.
+
 ## Why this exists
 
 Vaka is administered through a Java client or a web app, and neither offers an interface a

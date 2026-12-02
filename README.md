@@ -27,10 +27,13 @@ the MCP goes through a preview first, because this system opens real doors.
 - **Login.** The client fetches a nonce, then logs in with `md5(nonce + md5(password))`, the
   scheme the web app uses. Every later call carries the session cookies and the
   `X-XSRF-TOKEN` header.
-- **Short sessions.** Vaka allows an operator one session at a time. Every call to the
-  controller happens inside a short login of its own (a tool call makes one or two), so
-  nothing is held open between tool calls. Give the agent its own operator account: a login
-  from here ends any session a person has open as the same operator.
+- **One login per burst of work.** The server logs in when a tool first needs the
+  controller, keeps that session for the tool calls that follow and logs out after five
+  idle minutes (`VAKA_SESSION_IDLE`) or when it stops. Vaka writes every login and logout
+  to its event log, so a login per call would fill the log. If the controller ends the
+  session in between, the server logs in again and repeats the call. Vaka allows an
+  operator one session at a time, so give the agent its own operator account: a login from
+  here ends any session a person has open as the same operator.
 - **Reads are direct.** Tables are read through `database/<table>`. PINs, door codes,
   password hashes and any field named like a password or secret are shown as `<set>` unless
   the caller passes `reveal_codes`.
@@ -59,8 +62,8 @@ the MCP goes through a preview first, because this system opens real doors.
 | `vaka_list` | read | Rows of any table, with Vaka's filters |
 | `vaka_doors` | read | All doors with their time schedule |
 | `vaka_accessgroups` | read | All access groups with doors, schedule and whether a door code is set |
-| `vaka_events` | read | The access and event log for a period, with a text filter |
-| `vaka_bookings` | read | Bookings of bookable objects (laundry room and the like) |
+| `vaka_events` | read | The access and event log for a period, newest first, with a text filter |
+| `vaka_bookings` | read | Bookings with time, the object booked (laundry room and the like) and who booked |
 | `vaka_files` | read | Files of the info centre and the playlist slots that show each |
 | `vaka_download_file` | read | Save a stored PDF into the download directory on the machine the server runs on |
 | `vaka_update` | write | Change fields on one record of a table |
@@ -100,11 +103,13 @@ them like any other write:
 
 Unit tests run against a stand-in server that speaks the same protocol (`tests/`). "Live"
 means run against a real controller, an Axema B60 with Vaka 5.12.0001, on 2026-12-02 with
-the code of version 0.1.0; the download tool was run again with 0.1.1.
+the code of version 0.1.0; the download tool was run again with 0.1.1, events, bookings and
+the kept session with 0.1.2.
 
 | Function | Unit tests | Live |
 |---|---|---|
 | Login, XSRF header, logout | yes | yes |
+| One login kept across tool calls, logged out when idle, replaced when the box ended it | yes | kept across calls: yes |
 | No session or socket left behind after a failed login | yes | no |
 | Settings and secrets files, permission check, environment override | yes | yes |
 | Clear error when the box or its web backend is down | yes | no |

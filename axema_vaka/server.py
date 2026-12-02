@@ -1,8 +1,9 @@
 """Axema Vaka MCP server (stdio, stdlib only).
 
-Every call to the controller happens inside a short login of its own, so no session is
-held between tool calls and a person using the web app as the same operator is only
-interrupted for a moment.
+The server logs in when a tool first needs the controller and keeps that session for the
+tool calls that follow. It logs out when the session has been idle for VAKA_SESSION_IDLE
+seconds (default 300) and when the server stops. Vaka allows an operator one session at a
+time, so give the agent an operator of its own.
 
 Write tools are TWO-STEP. Called without confirm_token they return what would change and a
 confirm_token, and write nothing. Called again with the same arguments plus that token they
@@ -15,12 +16,15 @@ preview first.
 Codes (PIN, password hash, door code and anything named like a password or secret) are
 redacted in all output unless reveal_codes=true is passed.
 """
+import atexit
+import contextlib
 import datetime as dt
 import hashlib
 import json
 import os
 import secrets
 import sys
+import threading
 import time
 import traceback
 
@@ -71,8 +75,67 @@ def cfg():
     return _config
 
 
+_shared = None                 # the logged-in client kept between tool calls
+_shared_lock = threading.RLock()
+_idle_timer = None
+_last_used = 0.0
+
+
+@contextlib.contextmanager
 def session():
-    return Vaka(config=cfg())
+    """A logged-in client. The login is kept and reused by the tool calls that follow, and
+    ended once it has been idle for VAKA_SESSION_IDLE seconds, so the controller's event log
+    gets one login per burst of work, not one per call. With VAKA_SESSION_IDLE=0 every use
+    logs in and out."""
+    global _shared, _last_used
+    idle = cfg().session_idle
+    if idle <= 0:
+        with Vaka(config=cfg()) as v:
+            yield v
+        return
+    with _shared_lock:
+        if _shared is None:
+            v = Vaka(config=cfg())
+            v.auto_relogin = True
+            v.login()
+            _shared = v
+        try:
+            yield _shared
+        finally:
+            _last_used = time.monotonic()
+            _arm_idle_timer(idle)
+
+
+def _arm_idle_timer(idle):
+    global _idle_timer
+    if _idle_timer is not None:
+        _idle_timer.cancel()
+    _idle_timer = threading.Timer(idle, _logout_if_idle, args=(idle,))
+    _idle_timer.daemon = True
+    _idle_timer.start()
+
+
+def _logout_if_idle(idle):
+    with _shared_lock:
+        if time.monotonic() - _last_used >= idle * 0.9:
+            close_session()
+
+
+def close_session():
+    """Log out the kept session, if there is one."""
+    global _shared, _idle_timer
+    with _shared_lock:
+        if _idle_timer is not None:
+            _idle_timer.cancel()
+            _idle_timer = None
+        if _shared is not None:
+            try:
+                _shared.logout()
+            finally:
+                _shared = None
+
+
+atexit.register(close_session)
 
 
 def unwrap(table, res):
@@ -393,28 +456,34 @@ def t_events(a):
         csv = v.export_events(start, stop, a.get('lang'))
     lines = csv.decode('utf-8-sig').splitlines()
     body = [ln for ln in lines[1:] if ln.strip()]
+    if body and body[0].split(';')[0] < body[-1].split(';')[0]:
+        body.reverse()                # the export comes oldest first; show newest first
     if a.get('contains'):
         needles = [s.lower() for s in a['contains'].split('|')]
         body = [ln for ln in body if any(n in ln.lower() for n in needles)]
-    limit = int(a.get('limit', 300))
-    return {'columns': lines[0] if lines else '', 'count': len(body), 'rows': body[-limit:]}
+    rows = body[:max(0, int(a.get('limit', 300)))]
+    stamp = lambda unix: dt.datetime.fromtimestamp(unix, cfg().tz).strftime('%Y-%m-%d %H:%M')  # noqa: E731
+    return {'columns': lines[0] if lines else '', 'window': {'from': stamp(start), 'to': stamp(stop)},
+            'count': len(body), 'showing': f'the {len(rows)} newest of {len(body)}, newest first', 'rows': rows}
 
 
 def t_bookings(a):
+    now_v = int(time.time()) - VAKA_EPOCH
     with session() as v:
-        res = fetch_all(v, 'reservation')
+        rows = sorted(fetch_all(v, 'reservation'), key=lambda r: r.get('start_time', 0))
+        if not a.get('include_past'):
+            rows = [r for r in rows if r.get('stop_time', 0) >= now_v]
+        rows = [get_one(v, 'reservation', r['id']) for r in rows]      # the list rows do not say which object
+        objects = {o['id']: o.get('name') for o in fetch_all(v, 'reservationobject')}
         names = {}
-        for pid in {r.get('person') for r in res}:
+        for pid in {r.get('person') for r in rows}:
             try:
                 names[pid] = get_one(v, 'person', pid).get('name')
             except VakaError:
                 names[pid] = None
-    now_v = int(time.time()) - VAKA_EPOCH
-    rows = sorted(res, key=lambda r: r.get('start_time', 0))
-    if not a.get('include_past'):
-        rows = [r for r in rows if r.get('stop_time', 0) >= now_v]
     return [{'id': r['id'], 'start': local(r.get('start_time')), 'stop': local(r.get('stop_time')),
-             'object': r.get('reservation_object'), 'person_id': r.get('person'), 'person': names.get(r.get('person')),
+             'object_id': r.get('reservation_object'), 'object': objects.get(r.get('reservation_object')),
+             'person_id': r.get('person'), 'person': names.get(r.get('person')),
              'status': r.get('reservation_status'),
              'status_name': RESERVATION_STATUS.get(r.get('reservation_status'))} for r in rows]
 
@@ -670,10 +739,10 @@ TOOLS = [
      {'table': {'type': 'string', 'enum': TABLES}, 'filters': OBJ, 'limit': INT, 'reveal_codes': REVEAL}, ['table'], t_list),
     ('vaka_doors', 'All doors with id, name and time schedule.', {}, [], t_doors),
     ('vaka_accessgroups', 'All access groups with door code status, time schedule and doors.', {'reveal_codes': REVEAL}, [], t_accessgroups),
-    ('vaka_events', 'Access/event log as CSV rows (Time;Source;Event;User;Event Id;Operation). Default last 24 h. contains = "text|other" filter. lang "sv" gives Swedish event names, anything else English.',
+    ('vaka_events', 'Access/event log as CSV rows (Time;Source;Event;User;Event Id;Operation), newest first. Default window: the last 24 h. limit keeps the newest rows of the window (default 300); count is how many the window holds. contains = "text|other" filter. lang "sv" gives Swedish event names, anything else English.',
      {'hours': {'type': 'number'}, 'from': {'type': 'string', 'description': 'local ISO time, e.g. 2026-01-31T06:00'},
       'to': STR, 'contains': STR, 'limit': INT, 'lang': STR}, [], t_events),
-    ('vaka_bookings', 'Bookings (reservations of bookable objects such as a laundry room) with local times and the booking person. Future only unless include_past.',
+    ('vaka_bookings', 'Bookings (reservations of bookable objects such as a laundry room) with local times, the object booked and the booking person. Future only unless include_past.',
      {'include_past': BOOL}, [], t_bookings),
     ('vaka_files', 'Files of the info centre (PDFs, web links, clock, tenant list) with the playlist slots that show each.', {}, [], t_files),
     ('vaka_download_file', 'Save a PDF of the info centre into the download directory of this machine. name is a plain file name (default: the name shown in Vaka); an existing file is never overwritten. Returns where it was saved.',
@@ -742,6 +811,13 @@ def handle(req):
 
 
 def main():
+    try:
+        serve()
+    finally:
+        close_session()
+
+
+def serve():
     for line in sys.stdin:
         line = line.strip()
         if not line:

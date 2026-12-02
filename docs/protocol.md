@@ -25,6 +25,9 @@ value of that cookie (measured: cookies alone give 401).
 | 422 | unknown table or bad request |
 | 502 | the web backend on the controller is down. The controller can still run doors and serve the Java client; a restart of the controller brought it back (measured once) |
 
+Every login and logout is written to the event log. A session left idle for 75 seconds was
+still valid (measured; how long the controller keeps one is not known).
+
 The session record carries `force_pwd_change`; while it is 1 the operator has to set a new
 password in the web app before anything else works.
 
@@ -84,6 +87,8 @@ Filters, as query parameters: `filterexact_<field>=`, `filteroutexact_<field>=`,
 - `reservation_status`: 0 unused, 1 used, 2 blocked, 3 cancelled, 4 hidden (names from the
   app).
 - `identity_type`: 0 group, 1 person, 2 service.
+- A booking in the list has no `reservation_object`, `reservation_node` or `booking_time`;
+  the record fetched by id does (measured).
 - A booking is created with `POST database/reservation?domain_id=D`, where
   `D = reservation_object // 8` (8 booking objects per domain). From the app, never run by
   us.
@@ -135,7 +140,8 @@ status.
 range is measured, the rest is what the app sends). The controller we looked at keeps
 about twelve months.
 
-`export_events` returns what the app's export button gives: from <= time < to, UTF-8 with a
+`export_events` returns what the app's export button gives: from <= time < to, oldest first
+(measured), not capped (1 239 rows for 24 hours matched the table's count), UTF-8 with a
 byte order mark, `;` separated, columns `Time;Source;Event;User;Event Id;Operation`, times
 in the controller's local time. `lang=sv` gives Swedish event names, any other value
 English. Every login by this client shows up in the log as a login from its address.

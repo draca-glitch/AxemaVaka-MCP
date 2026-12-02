@@ -84,6 +84,7 @@ class Config:
     audit_dir: str = ''
     download_dir: str = ''
     timeout: float = 20.0
+    session_idle: float = 300.0
     allow_http: bool = False
 
     def __post_init__(self):
@@ -146,7 +147,8 @@ def load_config(settings_file=None, secrets_file=None, environ=None):
         tz_name=values.get('VAKA_TZ', ''), lang=values.get('VAKA_LANG', 'en'),
         audit_dir=os.path.expanduser(values.get('VAKA_AUDIT_DIR', '')),
         download_dir=os.path.expanduser(values.get('VAKA_DOWNLOAD_DIR', '')),
-        timeout=float(values.get('VAKA_TIMEOUT', 20)), allow_http=values.get('VAKA_ALLOW_HTTP') == '1')
+        timeout=float(values.get('VAKA_TIMEOUT', 20)), allow_http=values.get('VAKA_ALLOW_HTTP') == '1',
+        session_idle=float(values.get('VAKA_SESSION_IDLE', 300)))
 
 
 def _md5(text):
@@ -167,6 +169,7 @@ class Vaka:
         self._conn = None
         self._cookies = {}
         self.session = None
+        self.auto_relogin = False      # set by a caller that keeps the session open between uses
 
     # -- transport -----------------------------------------------------------------
     def _connect(self):
@@ -297,10 +300,21 @@ class Vaka:
         return False
 
     # -- data ----------------------------------------------------------------------
+    def _send(self, request):
+        """Run request() -> (status, payload). A kept session can have ended on the box's side
+        (timed out, box restarted, or the operator logged in elsewhere): then nothing was done,
+        so log in again and send it once more."""
+        status, payload = request()
+        if status in (401, 409) and self.auto_relogin:
+            self._cookies.clear()
+            self._login()
+            status, payload = request()
+        return status, payload
+
     def call(self, method, path, body=None, **params):
         if params:
             path += ('&' if '?' in path else '?') + urllib.parse.urlencode(params)
-        status, text = self._request(method.upper(), path, body)
+        status, text = self._send(lambda: self._request(method.upper(), path, body))
         if status >= 400:
             raise VakaError(f'{method.upper()} {path} -> HTTP {status}{self._hint(status)}', status, text)
         return self._parse(text)
@@ -322,7 +336,8 @@ class Vaka:
         """Store the bytes of a PDF on an existing genericfile record (type 10), the way the
         web app's info centre does: PUT pdf/genericfile?id=<id> with the file as the body."""
         query = urllib.parse.urlencode({'id': int(file_id)})
-        status, text = self._request('PUT', 'pdf/genericfile?' + query, data, content_type='application/pdf')
+        status, text = self._send(lambda: self._request('PUT', 'pdf/genericfile?' + query, data,
+                                                         content_type='application/pdf'))
         if status >= 400:
             raise VakaError(f'PUT pdf/genericfile?id={file_id} -> HTTP {status}{self._hint(status)}', status, text)
         return self._parse(text)
@@ -334,7 +349,7 @@ class Vaka:
         if not all(FILE_SEGMENT.fullmatch(part) and part.strip('.') for part in parts):
             raise VakaError(f'{source!r} is not a file name the controller would give out')
         path = '/files/' + '/'.join(parts)
-        status, data = self._request('GET', path, raw=True, absolute=True)
+        status, data = self._send(lambda: self._request('GET', path, raw=True, absolute=True))
         if status != 200:
             raise VakaError(f'GET {path} -> HTTP {status}{self._hint(status)}', status, data[:300].decode('utf-8', 'replace'))
         return data
@@ -350,13 +365,15 @@ class Vaka:
         columns Time;Source;Event;User;Event Id;Operation, Time in the box's local time).
         Covers start <= time < stop, both unix seconds. lang 'sv' gives Swedish event names,
         anything else English."""
-        query = urllib.parse.urlencode({
-            'xsrf_token': self._cookies.get('XSRF-TOKEN', ''),
-            'from': int(start) - VAKA_EPOCH,
-            'to': int(stop) - VAKA_EPOCH,
-            'lang': lang or self.config.lang,
-        })
-        status, data = self._request('GET', 'export_events?' + query, raw=True)
+        def request():          # the query carries the session's own token, so build it per attempt
+            query = urllib.parse.urlencode({
+                'xsrf_token': self._cookies.get('XSRF-TOKEN', ''),
+                'from': int(start) - VAKA_EPOCH,
+                'to': int(stop) - VAKA_EPOCH,
+                'lang': lang or self.config.lang,
+            })
+            return self._request('GET', 'export_events?' + query, raw=True)
+        status, data = self._send(request)
         if status != 200:
             raise VakaError(f'export_events -> HTTP {status}{self._hint(status)}', status,
                             data[:300].decode('utf-8', 'replace'))

@@ -2,6 +2,19 @@
 
 ### 2026-12-02
 
+- **0.1.2, one login per burst of work**: the server logged in and out of Vaka for every
+  tool call, and Vaka writes each login and logout to its event log, so four calls left
+  eight lines there. The login is now kept for the calls that follow and ended after
+  `VAKA_SESSION_IDLE` seconds without work (default 300, 0 = the old behaviour) or when the
+  server stops. A session the controller ended in between is replaced and the call sent
+  again.
+- **0.1.2, `vaka_bookings` names the object**: `object` was always null, because the list
+  of bookings does not carry it. Each booking shown is now read in full; `object` is the
+  object's name and `object_id` its id.
+- **0.1.2, `vaka_events` says what it shows**: rows now come newest first, with the window
+  and a line such as "the 5 newest of 1226, newest first". `limit` already kept the newest
+  rows, but listed them oldest first and did not say so, which read as the wrong end of the
+  window.
 - **0.1.1, three holes closed the day 0.1.0 went up**: found by a security review of the
   first commit. (1) `vaka_get` and `vaka_list` put the table name into the request path
   without checking it, so a name like `door/../../command` could have reached an action path

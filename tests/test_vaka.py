@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -25,6 +26,7 @@ class Base(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         server._config = None
+        self.addCleanup(server.close_session)
 
     def writes(self):
         return [r for r in self.stub.requests if r[0] != 'GET']
@@ -311,11 +313,57 @@ class ServerTest(Base):
     def test_events_and_bookings(self):
         events = server.t_events({'contains': 'denied'})
         self.assertEqual((events['count'], events['columns']), (1, 'Time;Source;Event;User;Event Id;Operation'))
+        latest = server.t_events({'limit': 1})
+        self.assertEqual((latest['count'], latest['showing']), (2, 'the 1 newest of 2, newest first'))
+        self.assertTrue(latest['rows'][0].startswith('2026-01-01 11:00'))
+        self.assertTrue(server.t_events({})['rows'][1].startswith('2026-01-01 10:00'))
         far = 10 ** 9
-        self.stub.add('reservation', person=12, reservation_object=0, start_time=far, stop_time=far + 3600, reservation_status=0)
-        self.stub.add('reservation', person=12, reservation_object=0, start_time=10, stop_time=20, reservation_status=1)
-        self.assertEqual([b['person'] for b in server.t_bookings({})], ['Flat 1'])
+        self.stub.add('reservationobject', id=3, name='Laundry room')
+        self.stub.list_fields['reservation'] = ['id', 'person', 'start_time', 'stop_time', 'reservation_status']
+        self.stub.add('reservation', person=12, reservation_object=3, start_time=far, stop_time=far + 3600, reservation_status=0)
+        self.stub.add('reservation', person=12, reservation_object=3, start_time=10, stop_time=20, reservation_status=1)
+        booking = server.t_bookings({})
+        self.assertEqual([(b['person'], b['object'], b['object_id']) for b in booking], [('Flat 1', 'Laundry room', 3)])
         self.assertEqual([b['status_name'] for b in server.t_bookings({'include_past': True})], ['used', 'unused'])
+
+    def test_one_login_serves_the_calls_that_follow(self):
+        server.t_doors({})
+        server.t_whoami({})
+        preview = server.t_door_in_accessgroup({'accessgroup_id': 5, 'door_id': 1, 'member': True})
+        server.t_door_in_accessgroup({'accessgroup_id': 5, 'door_id': 1, 'member': True, 'confirm_token': preview['confirm_token']})
+        self.assertEqual((self.stub.logins, len(self.stub.sessions)), (1, 1))
+        server.close_session()
+        self.assertEqual(self.stub.sessions, {})
+
+    def test_a_session_the_box_ended_is_replaced_without_losing_the_call(self):
+        server.t_doors({})
+        self.stub.sessions.clear()                    # timed out, box restarted, or someone logged in as the operator
+        preview = server.t_update({'table': 'person', 'id': 12, 'fields': {'name': 'Flat 1B'}})
+        self.stub.sessions.clear()
+        done = server.t_update({'table': 'person', 'id': 12, 'fields': {'name': 'Flat 1B'}, 'confirm_token': preview['confirm_token']})
+        self.assertEqual((done['result'], self.stub.tables['person'][12]['name']), ('WRITTEN', 'Flat 1B'))
+        self.stub.sessions.clear()
+        self.assertEqual(server.t_events({})['count'], 2)       # the export carries the session token in its query
+        self.assertEqual(self.stub.logins, 4)
+
+    def test_idle_session_is_logged_out(self):
+        with mock.patch.dict(os.environ, {'VAKA_SESSION_IDLE': '0.2'}):
+            server._config = None
+            server.t_doors({})
+            self.assertEqual(len(self.stub.sessions), 1)
+            deadline = time.monotonic() + 3
+            while self.stub.sessions and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(self.stub.sessions, {})
+            server.t_doors({})
+            self.assertEqual(self.stub.logins, 2)
+
+    def test_session_idle_zero_logs_in_and_out_every_time(self):
+        with mock.patch.dict(os.environ, {'VAKA_SESSION_IDLE': '0'}):
+            server._config = None
+            server.t_doors({})
+            server.t_doors({})
+            self.assertEqual((self.stub.logins, self.stub.sessions), (2, {}))
 
 
 class FileTest(Base):

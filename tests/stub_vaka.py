@@ -28,6 +28,7 @@ class StubVaka:
         self.fail_pdf_upload = False
         self.corrupt_pdf_upload = False
         self.force_pwd_change = 0
+        self.list_fields = {}     # table -> the fields a list row carries (the real box sends short rows)
         self.slow_store = 0       # this many /files/ requests answer 404 first
         self.files = {}           # source -> bytes, served under /files/
         self.page_cap = None      # unpaged lists are cut to this many rows, more_after=True
@@ -157,6 +158,8 @@ class StubVaka:
                         found = []            # the real box returns nothing for start without stop
                     elif stub.page_cap is not None and len(found) > stub.page_cap:
                         found, more = found[:stub.page_cap], True
+                    if 'id' not in query and table in stub.list_fields:
+                        found = [{k: r[k] for k in stub.list_fields[table] if k in r} for r in found]
                     return self.reply(200, {table + 's': found, 'more_before': False, 'more_after': more})
                 if self.command == 'PUT':
                     record = json.loads(body)

@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "axema-vaka-mcp"
+dynamic = ["version"]
+description = "Unofficial MCP server and client for the Axema Vaka access control web admin"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+authors = [{ name = "Mikael Wedlund" }]
+
+[project.urls]
+Repository = "https://github.com/draca-glitch/AxemaVaka-MCP"
+
+[project.scripts]
+vaka = "axema_vaka.client:main"
+vaka-mcp = "axema_vaka.server:main"
+
+[tool.setuptools]
+packages = ["axema_vaka"]
+
+[tool.setuptools.dynamic]
+version = { attr = "axema_vaka.__version__" }

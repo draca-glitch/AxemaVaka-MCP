@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.venv/
+node_modules/
+*.env
+!*.env.example
+audit/
+events/
+*.csv
+CLAUDE.md

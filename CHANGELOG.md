@@ -1,0 +1,44 @@
+# Changelog
+
+### 2026-12-02
+
+- **First version, 0.1.0**: the Vaka client and MCP server that had been built in place on
+  one server, made into a package anyone can install. Nothing site-specific is left in the
+  code: where the controller is and who logs in come from two files, `settings.env` and
+  `secrets.env` (mode 600 or it is refused), or from `VAKA_*` variables.
+- **Writes need a preview token**: a write tool returns a `confirm_token` with its preview
+  and writes only when called again with it. Before, `confirm=true` on the first call wrote
+  at once, so the preview was a convention. The token is random, works for one write and
+  for 30 minutes, and is tied to the request and to the values the preview showed, so a
+  record changed in between is not overwritten blind and one approval cannot be replayed.
+- **Every table is writable**: `vaka_update` and `vaka_create` take any of the 27 tables
+  except the event log and live person state, `vaka_delete` the same minus info centre
+  files, which have their own tool. Before: five tables for update, two for create and
+  delete.
+- **Info centre PDFs**: `vaka_files`, `vaka_download_file`, `vaka_upload_pdf`,
+  `vaka_delete_file`. An upload stores the new file, reads it back and compares it, moves
+  the playlist slots over and only then removes the file it replaces, after saving a copy.
+- **`vaka_raw` no longer runs every GET at once**: only table reads, the name lookups and
+  `check_logged_in` do. The web app triggers the controller with GET calls too (`command`,
+  `backup`), so any other path now takes the preview. The path has to be a plain one: dot
+  segments, percent-encoding and a query string in it are refused.
+- **Lists are complete**: the old paging sent `start` with `limit`, which the controller
+  answers with nothing or ignores. Lists are now read whole and paged by row offset only
+  when the controller says there is more. `vaka_list` reports the total.
+- **Bookings**: the domain of a new booking is worked out from the booking object and sent
+  as `domain_id`, the name the web app puts on the wire. The old code sent `domainId`, the
+  name inside the app's code. Not yet run against a controller. Bookings show the status
+  name.
+- **Codes stay hidden more widely**: besides PIN, password and door code, any field named
+  like a password or secret is redacted, and `vaka_download_file` only saves PDFs, so it
+  cannot be used to fetch a stored private key.
+- **Browser helper**: `tools/browser/vaka-browser.mjs` lists the API calls an admin screen
+  makes. It now checks the certificate (the old one switched the check off) and no longer
+  sends writes; those go through the client.
+- **Errors**: a controller whose web backend is down (HTTP 502) is named as that, a lost
+  connection during a write says that the change may or may not have gone through, and a
+  failed login no longer leaves a session or socket behind.
+- **Known and left open**: the remote door control, backup, clock and blacklist actions
+  have no tools of their own and are reachable through `vaka_raw` only. Door codes, PINs and access
+  group changes are covered by unit tests but have not been written to a real controller
+  through this server.

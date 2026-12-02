@@ -1,0 +1,11 @@
+{
+  "name": "vaka-browser",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Headless-browser helper for finding out which API calls a Vaka admin screen makes",
+  "type": "module",
+  "license": "MIT",
+  "dependencies": {
+    "playwright-core": "^1.65.1"
+  }
+}

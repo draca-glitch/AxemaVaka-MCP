@@ -123,15 +123,33 @@ do something, also with GET.
 | `check_logged_in` | read; returns the controller's time as `vaka_time` |
 | `event_filter_names/person`, `/door`, `/clustercontroller`, `person_filter_names/person`, `person_filter_names_with_profile/person` | read; name lists for filters |
 | `export_events?xsrf_token=<XSRF cookie>&from=&to=&lang=` | read; CSV of the event log, see below |
-| `door_control?domain=&door=&method=&guid=` | PUT, empty body. `method`: 1 unlock for a limited time, 2 unlock permanently, 3 lock again. `door` is the door id within its domain. From the app, never run by us |
+| `door_control?domain=&door=&method=&guid=` | PUT, body `{}`. `domain` = door id // 50, `door` = door id % 50 (50 doors per domain), `method`: 1 unlock for the door's open time, 2 unlock and stay unlocked, 3 lock again, `guid`: a UUID the caller makes up; the answer on the websocket carries it. The app only offers this for doors with `allow_pc_remote_control` = 1. From the app, never run by us |
 | `command?type=1&...` | GET that makes the controller take a photo. From the app |
-| `backup?notes=&flags=0` | GET that creates a backup; the file is then under `/files/backup/<name>`. From the app |
+| `backup?notes=&flags=0` | GET that starts a backup. Progress and the file's name come on the websocket; the file is then under `/files/backup/<name>`, see below. From the app, never run by us |
+| `event_ack?event_id=<sequence number>` | GET that acknowledges an alarm. From the app, never run by us |
 | `set_time?vaka_time=`, `set_time_zone` | PUT, empty body, values as query parameters. From the app |
-| `event_ack`, `reservation_helper`, `vaka_online`, `external_system`, `offline_doors`, `offline_door_members`, `profiles`, `export_offline_config`, `offline_import_config`, `door_group`, `time_schedule`, `blacklist`, `persons_blacklist`, `global_blacklist`, `blacklist_card` | not looked at |
+| `reservation_helper`, `vaka_online`, `external_system`, `offline_doors`, `offline_door_members`, `profiles`, `export_offline_config`, `offline_import_config`, `door_group`, `time_schedule`, `blacklist`, `persons_blacklist`, `global_blacklist`, `blacklist_card` | not looked at |
 
-Other prefixes: `image/` for person photos, `/files/` for stored files (needs the
-`access_id` cookie), and a websocket at `wss://<host>/admin/websocket/` for live door
-status.
+Unacknowledged alarms are events with `filterexact_evt_defined_alarm=1` and
+`filterexact_alarm_acknowledged=0`; the app looks three weeks back.
+
+Other prefixes: `image/` for person photos and pictures of booking objects (the app
+resizes a picture to the sizes in the system record before it sends it), and `/files/` for
+stored files (needs the `access_id` cookie).
+
+## Websocket
+
+`wss://<host>/admin/websocket/`, opened with the session's cookies. JSON text messages both
+ways (measured: it opens, and `door_state` answers).
+
+| Send | Then the controller sends |
+|---|---|
+| `{"subscribe": "door_state", "door_id": N}` | at once, and on every change: `{"door_state": {"door_id": N, "online": true, "open": false, "unlocked": false, "alert": false, "alarm_activated_side_a": false, "alarm_activated_side_b": false, "bistable_open": false, "unlocktime": false}}` (measured) |
+| `{"subscribe": "door_control_response_events"}` | for each door command: `{"guid": ..., "statuscode": N, "door": ..., "domain": ...}`. Status: 1 accepted (more follows), 2 refused, 3 executed, 4 denied, 5 denied by security level, 6 denied by time schedule, 7 not authorised, 8 denied because the alarm is armed, 9 client error, 10 server error (from the app) |
+| `{"subscribe": "backup_events"}` | during a backup: `{"status_msg": "progress", "percent": "NN"}`, then `{"status_msg": "start_file_download", "filename": ...}`. The file to fetch is `/files/backup/<first two dash-separated parts of that filename>-<name of the system record>.bak` (from the app) |
+| `{"unsubscribe": "<channel>"}` | |
+
+It also pushes events, fault reports and which doors are offline without being asked.
 
 ## Event log
 

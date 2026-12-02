@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 
 from . import __version__
 from .client import VAKA_EPOCH, Vaka, VakaError, load_config, password_hash, vaka_time
@@ -45,6 +46,13 @@ WRITABLE = sorted(set(TABLES) - READ_ONLY_TABLES)
 RAW_READ_PREFIXES = ('database/', 'check_logged_in', 'event_filter_names/', 'person_filter_names/',
                      'person_filter_names_with_profile/')
 MAX_RESERVATION_OBJECTS_PER_DOMAIN = 8
+DOORS_PER_DOMAIN = 50
+DOOR_ACTIONS = {'unlock_briefly': 1, 'unlock': 2, 'lock': 3}       # method numbers of door_control
+DOOR_ANSWERS = {0: 'none', 1: 'accepted', 2: 'refused', 3: 'executed', 4: 'denied', 5: 'denied: security level',
+                6: 'denied: time schedule', 7: 'denied: not authorised', 8: 'denied: alarm is armed',
+                9: 'client error', 10: 'server error'}
+ANSWER_WAIT = 10.0         # seconds to wait for the controller's answer to a door command
+BACKUP_WAIT = 300.0        # seconds to wait for a backup to finish
 RESERVATION_STATUS = {0: 'unused', 1: 'used', 2: 'blocked', 3: 'cancelled', 4: 'hidden'}
 FILE_PDF = 10
 FILE_TYPES = {0: 'unknown', 1: 'tenant list', 2: 'web link', 4: 'clock', 10: 'pdf', 11: 'webserver certificate',
@@ -99,6 +107,10 @@ def session():
             v.auto_relogin = True
             v.login()
             _shared = v
+        elif time.monotonic() - _last_used > 20:
+            # after a pause the box may have closed the connection or ended the session: find out
+            # with a read, which reconnects and logs in again by itself, before any write goes out
+            _shared.get('check_logged_in')
         try:
             yield _shared
         finally:
@@ -508,22 +520,56 @@ def t_download_file(a):
         if rec.get('type') != FILE_PDF or not rec.get('source'):
             raise VakaError(f'file {rid} is a {FILE_TYPES.get(rec.get("type"), rec.get("type"))}: this tool only saves PDFs')
         data = v.fetch_file(rec['source'])
-    name = os.path.basename(str(a.get('name') or rec.get('displayname') or f'file-{rid}.pdf'))
-    if name in ('', '.', '..') or name.startswith('.'):
-        raise VakaError(f'{name!r} is not a usable file name')
-    if not name.lower().endswith('.pdf'):
-        name += '.pdf'
-    folder = cfg().download_dir
-    os.makedirs(folder, mode=0o700, exist_ok=True)
-    path = os.path.join(folder, name)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
-    except FileExistsError:
-        raise VakaError(f'{path} exists already; give another name') from None
-    with os.fdopen(fd, 'wb') as fh:
-        fh.write(data)
+    path = save_download(a.get('name') or rec.get('displayname') or f'file-{rid}.pdf', data, '.pdf')
     return {'id': rid, 'display_name': rec.get('displayname'), 'saved_to': path, 'bytes': len(data),
             'sha256': hashlib.sha256(data).hexdigest()}
+
+
+def door_states(v, door_ids, wait=5.0):
+    """{door id: state} as the controller reports it on its websocket, for the doors that
+    answered within `wait` seconds."""
+    states = {}
+    with v.socket() as ws:
+        for did in door_ids:
+            ws.send({'subscribe': 'door_state', 'door_id': did})
+        deadline = time.monotonic() + wait
+        while len(states) < len(door_ids) and time.monotonic() < deadline:
+            message = ws.recv(deadline - time.monotonic())
+            if message is None:
+                break
+            state = message.get('door_state')
+            if isinstance(state, dict) and state.get('door_id') in door_ids:
+                states[state['door_id']] = {k: val for k, val in state.items() if k != 'door_id'}
+    return states
+
+
+def t_door_status(a):
+    with session() as v:
+        doors = fetch_all(v, 'door')
+        if a.get('door_id') is not None:
+            doors = [d for d in doors if d['id'] == int(a['door_id'])]
+            if not doors:
+                raise VakaError(f'door id {a["door_id"]} not found')
+        states = door_states(v, [d['id'] for d in doors])
+    return [dict({'id': d['id'], 'name': d.get('name')}, **states.get(d['id'], {'state': 'no answer from the controller'}))
+            for d in doors]
+
+
+def alarm_row(event):
+    return {'sequence_number': event.get('sequence_number'), 'time': local(event.get('ts')),
+            'evt_type': event.get('evt_type'), 'name': event.get('name'), 'source': event.get('source'),
+            'origin': event.get('origin'), 'acknowledged': bool(event.get('alarm_acknowledged'))}
+
+
+def t_alarms(a):
+    now_v = int(time.time()) - VAKA_EPOCH
+    since = now_v - int(float(a.get('weeks', 3)) * 7 * 86400)
+    with session() as v:
+        res = v.get('database/event', filterexact_evt_defined_alarm=1, filterexact_alarm_acknowledged=0,
+                    any_in_ts_range=f'{since},{now_v}', limit=int(a.get('limit', 100)))
+    rows = unwrap('event', res)
+    return {'unacknowledged': len(rows), 'alarms': [alarm_row(e) for e in rows],
+            'note': 'the event text for a sequence number is in vaka_events, column Event Id'}
 
 
 # ---------------------------------------------------------------- write tools
@@ -699,6 +745,167 @@ def t_delete_file(a):
     return dict(plan, result='DELETED' if gone else 'DELETE SENT BUT RECORD STILL THERE', backup=snap, copy_of_file=copy)
 
 
+def save_download(name, data, suffix=''):
+    """Write into the download directory under a plain file name, mode 600, never over an
+    existing file. Returns the path."""
+    name = os.path.basename(str(name))
+    if name in ('', '.', '..') or name.startswith('.'):
+        raise VakaError(f'{name!r} is not a usable file name')
+    if suffix and not name.lower().endswith(suffix):
+        name += suffix
+    folder = cfg().download_dir
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    path = os.path.join(folder, name)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    except FileExistsError:
+        raise VakaError(f'{path} exists already; give another name') from None
+    with os.fdopen(fd, 'wb') as fh:
+        fh.write(data)
+    return path
+
+
+def t_door_control(a):
+    did, action = int(a['door_id']), a['action']
+    if action not in DOOR_ACTIONS:
+        raise VakaError(f'action must be one of {", ".join(DOOR_ACTIONS)}')
+    with session() as v:
+        door = get_one(v, 'door', did)
+        if not door.get('allow_pc_remote_control'):
+            raise VakaError(f'remote control is switched off for door {did} ({door.get("name")}) in Vaka '
+                            '(allow_pc_remote_control = 0); the web app does not offer it there either. '
+                            'It is a setting of the door record.')
+        plan = {'door_id': did, 'door': door.get('name'), 'action': action,
+                'meaning': {'unlock_briefly': f'unlock for the door\'s open time ({door.get("open_time")} s), then lock again',
+                            'unlock': 'unlock and STAY unlocked until someone locks it again',
+                            'lock': 'lock again after an unlock'}[action]}
+        expected = fingerprint('door_control', did, action)
+        if not a.get('confirm_token'):
+            try:
+                plan['state_now'] = door_states(v, [did], wait=3.0).get(did)
+            except VakaError as exc:
+                plan['state_now'] = f'unknown ({exc})'
+            return dict(plan, result=PREVIEW, confirm_token=issue_token(expected))
+        redeem_token(a['confirm_token'], expected)
+        guid = str(uuid.uuid4())
+        codes, state, ws = [], None, None
+        try:
+            ws = v.socket()
+            ws.send({'subscribe': 'door_control_response_events'})
+            ws.send({'subscribe': 'door_state', 'door_id': did})
+        except VakaError:
+            ws = None                  # the command still goes out; its answer just cannot be read
+        try:
+            v.put('door_control', {}, domain=did // DOORS_PER_DOMAIN, door=did % DOORS_PER_DOMAIN,
+                  method=DOOR_ACTIONS[action], guid=guid)
+            deadline = time.monotonic() + ANSWER_WAIT
+            while ws is not None and time.monotonic() < deadline:
+                message = ws.recv(deadline - time.monotonic())
+                if message is None:
+                    break
+                if isinstance(message.get('door_state'), dict) and message['door_state'].get('door_id') == did:
+                    state = {k: val for k, val in message['door_state'].items() if k != 'door_id'}
+                if message.get('guid') == guid and 'statuscode' in message:
+                    codes.append(int(message['statuscode']))
+                    if codes[-1] not in (0, 1):                 # anything after "accepted" is the outcome
+                        extra = ws.recv(1.5)                    # the door's new state usually follows at once
+                        if extra and isinstance(extra.get('door_state'), dict) and extra['door_state'].get('door_id') == did:
+                            state = {k: val for k, val in extra['door_state'].items() if k != 'door_id'}
+                        break
+        finally:
+            if ws is not None:
+                ws.close()
+    answers = [DOOR_ANSWERS.get(c, f'code {c}') for c in codes]
+    if codes and codes[-1] == 3:
+        result = 'EXECUTED'
+    elif codes and codes[-1] not in (0, 1):
+        result = 'NOT DONE, the controller answered: ' + answers[-1]
+    else:
+        result = (f'SENT, but the controller gave no final answer within {ANSWER_WAIT:.0f} s. '
+                  'Look at vaka_door_status and vaka_events before sending it again.')
+    audit({'op': 'door_control', 'door': did, 'action': action, 'guid': guid, 'answers': codes})
+    return dict(plan, result=result, controller_answers=answers, state_after=state)
+
+
+def t_ack_alarm(a):
+    seq = int(a['sequence_number'])
+
+    def find(v):
+        rows = unwrap('event', v.get('database/event', filterexact_sequence_number=seq, limit=1))
+        if not rows or rows[0].get('sequence_number') != seq:
+            raise VakaError(f'no event with sequence number {seq}')
+        return rows[0]
+    with session() as v:
+        event = find(v)
+        plan = {'alarm': alarm_row(event)}
+        if event.get('alarm_acknowledged'):
+            return dict(plan, result='no change needed, it is acknowledged already')
+        expected = fingerprint('ack_alarm', seq)
+        if not a.get('confirm_token'):
+            return dict(plan, result=PREVIEW, confirm_token=issue_token(expected))
+        redeem_token(a['confirm_token'], expected)
+        v.get('event_ack', event_id=seq)
+        done = bool(find(v).get('alarm_acknowledged'))
+    audit({'op': 'ack_alarm', 'sequence_number': seq, 'acknowledged': done})
+    return dict(plan, result='ACKNOWLEDGED' if done else 'SENT BUT THE EVENT STILL SHOWS AS NOT ACKNOWLEDGED')
+
+
+def t_set_clock(a):
+    def difference(v):
+        return v.get('check_logged_in')['vaka_time'] - (int(time.time()) - VAKA_EPOCH)
+    with session() as v:
+        before = difference(v)
+        ntp = get_one(v, 'system', 0).get('ntp_activated')
+        plan = {'controller_clock_minus_this_machine_seconds': before, 'ntp_activated_in_vaka': ntp,
+                'would': "set the controller's clock to this machine's clock"}
+        expected = fingerprint('set_clock')
+        if not a.get('confirm_token'):
+            return dict(plan, result=PREVIEW, confirm_token=issue_token(expected))
+        redeem_token(a['confirm_token'], expected)
+        v.put('set_time', {}, vaka_time=int(time.time()) - VAKA_EPOCH)
+        after = difference(v)
+    audit({'op': 'set_clock', 'difference_before': before, 'difference_after': after})
+    return dict(plan, result='SET', difference_after_seconds=after)
+
+
+def t_backup(a):
+    notes = str(a.get('notes') or '')
+    with session() as v:
+        system = get_one(v, 'system', 0)
+        plan = {'system': system.get('name'), 'last_backup': local(system.get('last_backup_time')), 'notes': notes,
+                'would': f'make the controller write a backup and save the file into {cfg().download_dir}'}
+        expected = fingerprint('backup', notes)
+        if not a.get('confirm_token'):
+            return dict(plan, result=PREVIEW, confirm_token=issue_token(expected))
+        redeem_token(a['confirm_token'], expected)
+        percent, filename = None, None
+        with v.socket() as ws:               # without it there is no way to learn the file's name: fail before starting
+            ws.send({'subscribe': 'backup_events'})
+            v.get('backup', notes=notes, flags=0)
+            deadline = time.monotonic() + BACKUP_WAIT
+            while time.monotonic() < deadline:
+                message = ws.recv(deadline - time.monotonic())
+                if message is None:
+                    break
+                if message.get('status_msg') == 'progress':
+                    percent = message.get('percent')
+                elif message.get('status_msg') == 'start_file_download':
+                    filename = str(message.get('filename') or '')
+                    break
+        if not filename:
+            audit({'op': 'backup', 'finished': False, 'last_progress': percent})
+            raise VakaError(f'the backup was started, but the controller did not report it finished within '
+                            f'{BACKUP_WAIT:.0f} s (last progress: {percent}). It may still complete on the controller; '
+                            'nothing was downloaded.')
+        # the web app builds the download name the same way: date and time of the file, then the system's name
+        name = '-'.join(filename.split('-')[:2]) + f'-{system.get("name")}.bak'
+        data = v.fetch_file('backup/' + name)
+    path = save_download(name, data)
+    audit({'op': 'backup', 'finished': True, 'file': name, 'bytes': len(data)})
+    return dict(plan, result='BACKUP SAVED', saved_to=path, bytes=len(data), sha256=hashlib.sha256(data).hexdigest(),
+                note='the file holds the whole system including PINs and door codes: keep it private')
+
+
 def t_raw(a):
     method = a['method'].upper()
     path = a['path'].lstrip('/')
@@ -745,6 +952,10 @@ TOOLS = [
     ('vaka_bookings', 'Bookings (reservations of bookable objects such as a laundry room) with local times, the object booked and the booking person. Future only unless include_past.',
      {'include_past': BOOL}, [], t_bookings),
     ('vaka_files', 'Files of the info centre (PDFs, web links, clock, tenant list) with the playlist slots that show each.', {}, [], t_files),
+    ('vaka_door_status', 'Live state of one door or of all doors, as the controller reports it: online, open, unlocked, alert, alarm.',
+     {'door_id': INT}, [], t_door_status),
+    ('vaka_alarms', 'Alarms nobody has acknowledged yet (default: the last 3 weeks).',
+     {'weeks': {'type': 'number'}, 'limit': INT}, [], t_alarms),
     ('vaka_download_file', 'Save a PDF of the info centre into the download directory of this machine. name is a plain file name (default: the name shown in Vaka); an existing file is never overwritten. Returns where it was saved.',
      {'id': INT, 'name': STR}, ['id'], t_download_file),
     ('vaka_update', 'WRITE. Change fields on one record of any table (partial record, snake_case field names as vaka_get returns them). Two-step.',
@@ -769,6 +980,14 @@ TOOLS = [
      ['path'], t_upload_pdf),
     ('vaka_delete_file', 'WRITE. Remove a file (PDF, web link) from the info centre and empty the playlist slots that show it. Two-step.',
      {'id': INT, 'confirm_token': TOKEN}, ['id'], t_delete_file),
+    ('vaka_door_control', 'WRITE, MOVES A REAL LOCK. Remote control of one door: unlock_briefly (unlocks for the door\'s open time, then locks again), unlock (stays unlocked until locked again), lock (locks again after an unlock). Only for doors that have remote control allowed in Vaka. Reports the controller\'s answer. Two-step.',
+     {'door_id': INT, 'action': {'type': 'string', 'enum': list(DOOR_ACTIONS)}, 'confirm_token': TOKEN}, ['door_id', 'action'], t_door_control),
+    ('vaka_ack_alarm', 'WRITE. Acknowledge one alarm by its sequence number (from vaka_alarms). Two-step.',
+     {'sequence_number': INT, 'confirm_token': TOKEN}, ['sequence_number'], t_ack_alarm),
+    ('vaka_set_clock', "WRITE. Set the controller's clock to the clock of the machine this server runs on. The preview shows the difference. Two-step.",
+     {'confirm_token': TOKEN}, [], t_set_clock),
+    ('vaka_backup', 'WRITE. Make the controller write a backup of the whole system and save the file into the download directory of this machine. Can take minutes. Two-step.',
+     {'notes': STR, 'confirm_token': TOKEN}, [], t_backup),
     ('vaka_raw', 'Escape hatch: any call under <admin>/web_client/. GET on database/ and the name lookups runs directly; everything else is two-step, GET included, because action paths (door_control, command, backup, set_time ...) change things or open doors.',
      {'method': {'type': 'string', 'enum': ['GET', 'PUT', 'POST', 'DELETE']}, 'path': STR, 'params': OBJ, 'body': {},
       'confirm_token': TOKEN, 'reveal_codes': REVEAL}, ['method', 'path'], t_raw),

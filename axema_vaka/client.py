@@ -26,6 +26,7 @@ Protocol (Vaka 5.12, read out of the web app's own code):
     GET session/logout
 Hashes are lowercase hex. Vaka timestamps are seconds since 2000-01-01 00:00 UTC.
 """
+import base64
 import dataclasses
 import datetime
 import hashlib
@@ -35,7 +36,9 @@ import os
 import re
 import socket
 import ssl
+import struct
 import sys
+import time
 import urllib.parse
 import zoneinfo
 
@@ -43,7 +46,8 @@ VAKA_EPOCH = 946684800                 # 2000-01-01T00:00:00Z as unix time
 DEFAULT_SETTINGS_FILE = '~/.config/axema-vaka/settings.env'
 DEFAULT_SECRETS_FILE = '~/.config/axema-vaka/secrets.env'
 LOOPBACK = {'127.0.0.1', 'localhost', '::1'}
-FILE_SEGMENT = re.compile(r'[A-Za-z0-9._-]+')        # one path segment under /files/
+BAD_FILE_SEGMENT = re.compile(r'[/\\\x00-\x1f]')         # what one path segment under /files/ may not hold
+WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 GATEWAY_HINT = (' (the web admin backend on the controller is not answering; the controller itself '
                 'may still be running doors. Restarting the controller has brought it back before)')
 
@@ -172,26 +176,36 @@ class Vaka:
         self.auto_relogin = False      # set by a caller that keeps the session open between uses
 
     # -- transport -----------------------------------------------------------------
-    def _connect(self):
+    def _open_socket(self):
+        """A connected socket to the controller, TLS-wrapped and verified for an https URL."""
         cfg = self.config
         addr = cfg.connect_ip or cfg.host
         try:
+            raw = socket.create_connection((addr, cfg.port), timeout=self._timeout)
             if cfg.scheme == 'http':
-                conn = http.client.HTTPConnection(addr, cfg.port, timeout=self._timeout)
-                conn.connect()
-            else:
-                # connect to the address, verify the certificate against the name in VAKA_URL
-                ctx = ssl.create_default_context(cafile=cfg.ca_file or None)
-                conn = http.client.HTTPSConnection(cfg.host, cfg.port, timeout=self._timeout, context=ctx)
-                raw = socket.create_connection((addr, cfg.port), timeout=self._timeout)
-                conn.sock = ctx.wrap_socket(raw, server_hostname=cfg.host)
+                return raw
+            # connected to the address; the certificate is verified against the name in VAKA_URL
+            ctx = ssl.create_default_context(cafile=cfg.ca_file or None)
+            return ctx.wrap_socket(raw, server_hostname=cfg.host)
         except ssl.SSLCertVerificationError as exc:
             raise VakaError(f'certificate check failed for {cfg.host}: {exc.verify_message}. Fix the certificate '
                             'or point VAKA_CA_FILE at the right CA; this client never skips verification') from exc
         except OSError as exc:
             via = f' via {addr}' if addr != cfg.host else ''
             raise VakaError(f'cannot connect to Vaka at {cfg.host}:{cfg.port}{via}: {exc}') from exc
+
+    def _connect(self):
+        cfg = self.config
+        cls = http.client.HTTPConnection if cfg.scheme == 'http' else http.client.HTTPSConnection
+        conn = cls(cfg.host, cfg.port, timeout=self._timeout)
+        conn.auto_open = 0                 # never let http.client reconnect on its own: it would skip the rules above
+        conn.sock = self._open_socket()
         self._conn = conn
+
+    def socket(self):
+        """The controller's websocket, opened with this session: answers to door commands, door
+        state and backup progress arrive there."""
+        return VakaSocket(self)
 
     def _request(self, method, path, body=None, raw=False, content_type='application/json', absolute=False):
         headers = {'Host': self.config.host_header, 'Accept': 'application/json, text/plain, */*'}
@@ -206,7 +220,7 @@ class Vaka:
                 data = data.encode('utf-8')
             headers['Content-Type'] = content_type
         for attempt in (1, 2):
-            if self._conn is None:
+            if self._conn is None or self._conn.sock is None:      # not yet connected, or the box closed it after its answer
                 self._connect()
             try:
                 self._conn.request(method, path if absolute else self.config.api_path + path.lstrip('/'),
@@ -311,7 +325,7 @@ class Vaka:
             status, payload = request()
         return status, payload
 
-    def call(self, method, path, body=None, **params):
+    def call(self, method, path, body=None, /, **params):      # positional-only: a query may be named method or path
         if params:
             path += ('&' if '?' in path else '?') + urllib.parse.urlencode(params)
         status, text = self._send(lambda: self._request(method.upper(), path, body))
@@ -319,16 +333,16 @@ class Vaka:
             raise VakaError(f'{method.upper()} {path} -> HTTP {status}{self._hint(status)}', status, text)
         return self._parse(text)
 
-    def get(self, path, **params):
+    def get(self, path, /, **params):
         return self.call('GET', path, **params)
 
-    def put(self, path, body, **params):
+    def put(self, path, body, /, **params):
         return self.call('PUT', path, body, **params)
 
-    def post(self, path, body, **params):
+    def post(self, path, body, /, **params):
         return self.call('POST', path, body, **params)
 
-    def delete(self, path, body=None, **params):
+    def delete(self, path, body=None, /, **params):
         return self.call('DELETE', path, body, **params)
 
     # -- files ----------------------------------------------------------------------
@@ -346,9 +360,9 @@ class Vaka:
         """Bytes of a stored file from <origin>/files/<source>; source is genericfile.source
         for a PDF, or backup/<name> for a backup."""
         parts = str(source).split('/')
-        if not all(FILE_SEGMENT.fullmatch(part) and part.strip('.') for part in parts):
+        if not all(part.strip('.') and not BAD_FILE_SEGMENT.search(part) for part in parts):
             raise VakaError(f'{source!r} is not a file name the controller would give out')
-        path = '/files/' + '/'.join(parts)
+        path = '/files/' + '/'.join(urllib.parse.quote(part, safe='') for part in parts)
         status, data = self._send(lambda: self._request('GET', path, raw=True, absolute=True))
         if status != 200:
             raise VakaError(f'GET {path} -> HTTP {status}{self._hint(status)}', status, data[:300].decode('utf-8', 'replace'))
@@ -378,6 +392,117 @@ class Vaka:
             raise VakaError(f'export_events -> HTTP {status}{self._hint(status)}', status,
                             data[:300].decode('utf-8', 'replace'))
         return data
+
+
+class VakaSocket:
+    """Just enough of RFC 6455 to talk to <admin>/websocket/: JSON text messages both ways.
+
+        with vaka.socket() as ws:
+            ws.send({'subscribe': 'door_state', 'door_id': 3})
+            message = ws.recv(5)          # a dict, or None when nothing came within 5 s
+    """
+
+    def __init__(self, vaka):
+        cfg = vaka.config
+        self._sock = vaka._open_socket()
+        key = base64.b64encode(os.urandom(16)).decode()
+        path = cfg.api_path[:-len('web_client/')] + 'websocket/'
+        cookies = '; '.join(f'{k}={v}' for k, v in vaka._cookies.items())
+        request = (f'GET {path} HTTP/1.1\r\nHost: {cfg.host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                   f'Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n'
+                   f'Origin: {cfg.scheme}://{cfg.host_header}\r\nCookie: {cookies}\r\n\r\n')
+        try:
+            self._sock.sendall(request.encode())
+            head = b''
+            while b'\r\n\r\n' not in head:
+                chunk = self._sock.recv(1)
+                if not chunk:
+                    break
+                head += chunk
+        except OSError as exc:
+            self.close()
+            raise VakaError(f'websocket handshake failed: {exc}') from exc
+        lines = head.decode('latin-1').split('\r\n')
+        accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+        headers = {k.strip().lower(): v.strip() for k, _, v in (ln.partition(':') for ln in lines[1:])}
+        if ' 101 ' not in lines[0] + ' ' or headers.get('sec-websocket-accept') != accept:
+            self.close()
+            raise VakaError(f'the controller did not open a websocket: {lines[0][:80]}')
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def close(self):
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def _frame(self, opcode, payload):
+        mask = os.urandom(4)
+        size = len(payload)
+        head = bytes([0x80 | opcode])
+        if size < 126:
+            head += bytes([0x80 | size])
+        elif size < 65536:
+            head += bytes([0x80 | 126]) + struct.pack('>H', size)
+        else:
+            head += bytes([0x80 | 127]) + struct.pack('>Q', size)
+        self._sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def send(self, message):
+        self._frame(0x1, json.dumps(message).encode('utf-8'))
+
+    def _read(self, count):
+        data = b''
+        while len(data) < count:
+            chunk = self._sock.recv(count - len(data))
+            if not chunk:
+                raise ConnectionError('websocket closed')
+            data += chunk
+        return data
+
+    def recv(self, timeout):
+        """The next JSON message as a dict, or None if none came within `timeout` seconds or the
+        controller closed the socket."""
+        deadline = time.monotonic() + timeout
+        text = b''
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            self._sock.settimeout(left)
+            try:
+                first, second = self._read(2)
+                size = second & 0x7f
+                if size == 126:
+                    size = struct.unpack('>H', self._read(2))[0]
+                elif size == 127:
+                    size = struct.unpack('>Q', self._read(8))[0]
+                mask = self._read(4) if second & 0x80 else None
+                payload = self._read(size)
+            except (socket.timeout, TimeoutError):
+                return None
+            except (OSError, ConnectionError):
+                return None
+            if mask:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            opcode = first & 0x0f
+            if opcode == 0x9:                       # ping: answer it and keep waiting
+                self._frame(0xA, payload)
+            elif opcode == 0x8:                     # close
+                return None
+            elif opcode in (0x0, 0x1):
+                text += payload
+                if first & 0x80:                    # last fragment
+                    try:
+                        return json.loads(text.decode('utf-8'))
+                    except ValueError:
+                        text = b''
 
 
 def vaka_time(seconds):

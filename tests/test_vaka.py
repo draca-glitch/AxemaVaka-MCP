@@ -113,7 +113,7 @@ class ClientTest(Base):
 
     def test_fetch_file_stays_under_files(self):
         with Vaka() as v:
-            for sneaky in ('../admin/web_client/command', 'a/../../x', '/etc/passwd', 'a b', '..', 'x/./y', ''):
+            for sneaky in ('../admin/web_client/command', 'a/../../x', '/etc/passwd', 'a\\b', '..', 'x/./y', '', 'a\nb'):
                 with self.assertRaisesRegex(VakaError, 'not a file name'):
                     v.fetch_file(sneaky)
         self.assertEqual([r for r in self.stub.requests if 'command' in r[1]], [])
@@ -302,6 +302,12 @@ class ServerTest(Base):
         with self.assertRaisesRegex(VakaError, 'confirm_token is not valid'):       # one token, one call
             server.t_raw({'method': 'GET', 'path': 'command', 'params': {'type': 1}, 'confirm_token': preview['confirm_token']})
         self.assertEqual(len(self.stub.actions), 1)
+        # a query parameter may carry the same name as one of the client's own arguments
+        preview = server.t_raw({'method': 'PUT', 'path': 'door_control', 'params': {'method': 1, 'path': 'x', 'body': 'y', 'guid': 'g', 'domain': 0, 'door': 2}})
+        server.t_raw({'method': 'PUT', 'path': 'door_control', 'params': {'method': 1, 'path': 'x', 'body': 'y', 'guid': 'g', 'domain': 0, 'door': 2},
+                      'confirm_token': preview['confirm_token']})
+        self.assertEqual(self.stub.actions[-1][1]['method'], '1')
+        self.stub.actions.pop()
         with self.assertRaisesRegex(VakaError, 'session/'):
             server.t_raw({'method': 'GET', 'path': 'session/logout'})
         for sneaky in ('database/../../files/backup/x', 'database/%2e%2e/command', 'database/..%2fcommand',
@@ -364,6 +370,103 @@ class ServerTest(Base):
             server.t_doors({})
             server.t_doors({})
             self.assertEqual((self.stub.logins, self.stub.sessions), (2, {}))
+
+
+class ActionTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.stub.add('system', id=0, name='Test House', ntp_activated=0, last_backup_time=0)
+        self.stub.add('door', id=3, name='Front door', allow_pc_remote_control=1, open_time=7)
+        self.stub.add('door', id=57, name='Garage', allow_pc_remote_control=1, open_time=5)
+        self.stub.add('door', id=4, name='Vault', allow_pc_remote_control=0, open_time=5)
+
+    def test_websocket_reports_door_state(self):
+        self.stub.door_states[57] = {'open': True}
+        one = server.t_door_status({'door_id': 57})
+        self.assertEqual(one, [{'id': 57, 'name': 'Garage', 'online': True, 'open': True, 'unlocked': False, 'alert': False}])
+        self.assertEqual([d['id'] for d in server.t_door_status({})], [3, 4, 57])
+        with self.assertRaisesRegex(VakaError, 'door id 99 not found'):
+            server.t_door_status({'door_id': 99})
+        self.assertEqual(self.stub.logins, 1)
+
+    def test_door_control_sends_what_the_app_sends_and_reports_the_answer(self):
+        preview = server.t_door_control({'door_id': 57, 'action': 'unlock_briefly'})
+        self.assertIn('PREVIEW ONLY', preview['result'])
+        self.assertEqual((preview['door'], preview['state_now']['unlocked']), ('Garage', False))
+        self.assertEqual(self.stub.actions, [])
+        done = server.t_door_control({'door_id': 57, 'action': 'unlock_briefly', 'confirm_token': preview['confirm_token']})
+        (name, query), = self.stub.actions
+        self.assertEqual((name, query['domain'], query['door'], query['method']), ('door_control', '1', '7', '1'))
+        self.assertRegex(query['guid'], r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')
+        self.assertEqual((done['result'], done['controller_answers'], done['state_after']['unlocked']),
+                         ('EXECUTED', ['accepted', 'executed'], True))
+        self.assertEqual(self.audit_lines()[-1]['answers'], [1, 3])
+        with self.assertRaisesRegex(VakaError, 'confirm_token is not valid'):       # one approval, one unlock
+            server.t_door_control({'door_id': 57, 'action': 'unlock_briefly', 'confirm_token': preview['confirm_token']})
+        self.assertEqual(len(self.stub.actions), 1)
+
+    def test_door_control_says_when_the_controller_refuses_or_stays_silent(self):
+        self.stub.door_answer = 8
+        preview = server.t_door_control({'door_id': 3, 'action': 'unlock'})
+        done = server.t_door_control({'door_id': 3, 'action': 'unlock', 'confirm_token': preview['confirm_token']})
+        self.assertEqual(done['result'], 'NOT DONE, the controller answered: denied: alarm is armed')
+        self.stub.door_answer = None
+        preview = server.t_door_control({'door_id': 3, 'action': 'lock'})
+        with mock.patch.object(server, 'ANSWER_WAIT', 0.4):
+            done = server.t_door_control({'door_id': 3, 'action': 'lock', 'confirm_token': preview['confirm_token']})
+        self.assertIn('no final answer', done['result'])
+        self.assertEqual(done['controller_answers'], ['accepted'])
+
+    def test_door_control_refuses_what_vaka_does_not_allow(self):
+        with self.assertRaisesRegex(VakaError, 'remote control is switched off for door 4'):
+            server.t_door_control({'door_id': 4, 'action': 'unlock_briefly'})
+        with self.assertRaisesRegex(VakaError, 'action must be one of'):
+            server.t_door_control({'door_id': 3, 'action': 'open_forever'})
+        self.assertEqual(self.stub.actions, [])
+
+    def test_alarms_and_acknowledging_one(self):
+        now = int(time.time()) - 946684800
+        self.stub.add('event', sequence_number=900, ts=now - 60, evt_type=5, evt_defined_alarm=1, alarm_acknowledged=0, name='Cellar')
+        self.stub.add('event', sequence_number=901, ts=now - 30, evt_type=5, evt_defined_alarm=1, alarm_acknowledged=1, name='Attic')
+        self.stub.add('event', sequence_number=902, ts=now - 10, evt_type=1, evt_defined_alarm=0, alarm_acknowledged=0, name='Flat 1')
+        alarms = server.t_alarms({})
+        self.assertEqual((alarms['unacknowledged'], alarms['alarms'][0]['sequence_number']), (1, 900))
+        preview = server.t_ack_alarm({'sequence_number': 900})
+        self.assertEqual(self.stub.actions, [])
+        done = server.t_ack_alarm({'sequence_number': 900, 'confirm_token': preview['confirm_token']})
+        self.assertEqual((done['result'], self.stub.actions), ('ACKNOWLEDGED', [('event_ack', {'event_id': '900'})]))
+        self.assertEqual(server.t_alarms({})['unacknowledged'], 0)
+        self.assertIn('no change needed', server.t_ack_alarm({'sequence_number': 901})['result'])
+        with self.assertRaisesRegex(VakaError, 'no event with sequence number 5'):
+            server.t_ack_alarm({'sequence_number': 5})
+
+    def test_set_clock(self):
+        self.stub.clock_skew = 95
+        preview = server.t_set_clock({})
+        self.assertAlmostEqual(preview['controller_clock_minus_this_machine_seconds'], 95, delta=2)
+        self.assertEqual(self.stub.actions, [])
+        done = server.t_set_clock({'confirm_token': preview['confirm_token']})
+        self.assertEqual(done['result'], 'SET')
+        self.assertAlmostEqual(done['difference_after_seconds'], 0, delta=2)
+        self.assertEqual(self.stub.actions[0][0], 'set_time')
+
+    def test_backup_is_made_and_saved(self):
+        preview = server.t_backup({'notes': 'before the change'})
+        self.assertEqual((preview['system'], self.stub.actions), ('Test House', []))
+        done = server.t_backup({'notes': 'before the change', 'confirm_token': preview['confirm_token']})
+        self.assertEqual(self.stub.actions, [('backup', {'notes': 'before the change', 'flags': '0'})])
+        self.assertEqual(os.path.basename(done['saved_to']), '20260101-120000-Test House.bak')
+        with open(done['saved_to'], 'rb') as fh:
+            self.assertEqual(fh.read(), b'BACKUP before the change')
+        self.assertEqual(os.stat(done['saved_to']).st_mode & 0o777, 0o600)
+        self.assertEqual(self.audit_lines()[-1]['finished'], True)
+
+    def test_backup_that_never_finishes_is_reported(self):
+        preview = server.t_backup({})
+        with mock.patch.object(server, 'BACKUP_WAIT', 0.4), mock.patch.object(self.stub, 'broadcast', lambda *a: None):
+            with self.assertRaisesRegex(VakaError, 'did not report it finished'):
+                server.t_backup({'confirm_token': preview['confirm_token']})
+        self.assertEqual(self.audit_lines()[-1], dict(self.audit_lines()[-1], op='backup', finished=False))
 
 
 class FileTest(Base):

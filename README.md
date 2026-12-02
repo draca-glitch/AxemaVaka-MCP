@@ -3,7 +3,8 @@
 An MCP server and a small Python client for the web admin of an Axema Vaka access control
 system. It lets an AI agent do the work a Vaka administrator does: look up people, tags and
 access groups, read the event log, handle bookings, change door codes and PINs, and upload
-or remove the PDFs shown on the information screens.
+or remove the PDFs shown on the information screens, see the state of the doors, unlock one
+remotely, acknowledge alarms and take a backup.
 
 Unofficial. Not made by, endorsed by or supported by Axema, and it contains no code from
 Axema. It talks to the same JSON API the Vaka web app itself uses, with an operator account
@@ -65,6 +66,8 @@ the MCP goes through a preview first, because this system opens real doors.
 | `vaka_events` | read | The access and event log for a period, newest first, with a text filter |
 | `vaka_bookings` | read | Bookings with time, the object booked (laundry room and the like) and who booked |
 | `vaka_files` | read | Files of the info centre and the playlist slots that show each |
+| `vaka_door_status` | read | Live state of one door or all: online, open, unlocked, alarm |
+| `vaka_alarms` | read | Alarms nobody has acknowledged yet |
 | `vaka_download_file` | read | Save a stored PDF into the download directory on the machine the server runs on |
 | `vaka_update` | write | Change fields on one record of a table |
 | `vaka_create` | write | Create a record in a table (person, booking, playlist item ...) |
@@ -75,6 +78,10 @@ the MCP goes through a preview first, because this system opens real doors.
 | `vaka_door_in_accessgroup` | write | Add a door to an access group or take it out |
 | `vaka_upload_pdf` | write | Upload a PDF to the info centre; replaces one with the same name and keeps it in the same playlist slots |
 | `vaka_delete_file` | write | Remove a PDF or web link and empty the playlist slots that show it |
+| `vaka_door_control` | write | Unlock a door for a moment, leave it unlocked, or lock it again, and report the controller's answer |
+| `vaka_ack_alarm` | write | Acknowledge one alarm |
+| `vaka_set_clock` | write | Set the controller's clock to this machine's clock |
+| `vaka_backup` | write | Make the controller write a backup and save the file into the download directory |
 | `vaka_raw` | both | Any call under `web_client/`. Table reads and the name lookups run at once, everything else is two-step |
 
 ### What the admin can do and how far this gets
@@ -86,25 +93,32 @@ That covers persons and tags, organisation groups, access groups, time schedules
 calendars, doors, zones, modules, entry phones, booking objects and bookings, the info
 centre, fault reports and operator rights.
 
-Some things the app does are actions, not records. They have no tool of their own yet. An
-agent reaches them through `vaka_raw`, which is an MCP tool like the others and previews
-them like any other write:
+Some things the app does are actions, not records:
 
-| Action | Call | State |
+| Action | Tool | State |
 |---|---|---|
-| Open, unlock or relock a door remotely | `PUT door_control?domain=&door=&method=&guid=` | call shape known, never run by us |
-| Create a backup | `GET backup?notes=&flags=0` | call shape known, never run by us. Downloading the backup file has no MCP tool yet; the Python client's `fetch_file` can |
-| Acknowledge alarms | `event_ack` | not looked at |
-| Set the clock and time zone | `PUT set_time?vaka_time=`, `PUT set_time_zone` | call shape known, never run by us |
-| Blacklists, offline doors and profiles | `blacklist`, `offline_doors`, `profiles` ... | not looked at |
-| Person photos, pictures of booking objects | `image/` | not looked at; `vaka_raw` carries text, not binary data |
+| See whether doors are online, open or unlocked | `vaka_door_status` | run against a real controller |
+| Unlock a door for a moment, leave it unlocked, lock it again | `vaka_door_control` | built from the web app's calls; **never sent to a real door** |
+| List and acknowledge alarms | `vaka_alarms`, `vaka_ack_alarm` | listing run for real (there were none); acknowledging never sent |
+| Set the controller's clock | `vaka_set_clock` | preview run for real; setting never sent |
+| Make a backup and fetch the file | `vaka_backup` | preview run for real; a backup never started |
+| Set the time zone | none, `vaka_raw`: `PUT set_time_zone` | call shape known, never run |
+| Blacklists, offline doors and profiles | none, `vaka_raw` | not looked at |
+| Person photos, pictures of booking objects | none | the app resizes pictures itself before sending them; not done here, and `vaka_raw` carries text only |
+
+`vaka_door_control` only works on doors that have remote control allowed in Vaka (the
+door's `allow_pc_remote_control`); the web app greys its button out on the others. It
+sends the command, then listens on the controller's websocket and reports what the
+controller answered: executed, or denied and why. "Never sent" above means what it says:
+the calls are copied from the web app's code and tested against a stand-in, and the first
+real use is the test.
 
 ## Tested
 
 Unit tests run against a stand-in server that speaks the same protocol (`tests/`). "Live"
 means run against a real controller, an Axema B60 with Vaka 5.12.0001, on 2026-12-02 with
 the code of version 0.1.0; the download tool was run again with 0.1.1, events, bookings and
-the kept session with 0.1.2.
+the kept session with 0.1.2, the door, alarm, clock and backup tools with 0.2.0.
 
 | Function | Unit tests | Live |
 |---|---|---|
@@ -133,6 +147,12 @@ the kept session with 0.1.2.
 | `vaka_set_door_code`, `vaka_set_person_pin`, `vaka_door_in_accessgroup` | yes | no: they change who gets through a real door |
 | `vaka_set_operator_password` | yes | no |
 | Preview token refused when made up, used twice, expired or when the previewed values changed | yes | made up and used twice: yes |
+| `vaka_door_status` and the websocket it reads | yes | yes: all doors answered |
+| `vaka_door_control`: the call, the controller's answer, refusal, silence | yes | no: never sent to a real door. Refusing a door without remote control: yes |
+| `vaka_alarms` | yes | yes (none to list) |
+| `vaka_ack_alarm` | yes | no |
+| `vaka_set_clock` | yes | preview only |
+| `vaka_backup` | yes | preview only |
 | `vaka_raw` table read | yes | yes |
 | `vaka_raw` action behind the preview | yes | preview only |
 | `vaka export-events` | yes | no (the client it was ported from exported 13 months on the same box) |
@@ -232,6 +252,8 @@ sends, then send the same. It needs Node and `playwright-core`; setup is in the 
 - The two-step write makes sure a preview happened and that nothing changed since. Whether
   a person really approved it is up to the agent and the client it runs in: keep the write
   tools behind a permission prompt.
+- A backup file holds the whole system, PINs and door codes included. `vaka_backup` saves it
+  mode 600 into the download directory; treat it like the secrets file.
 - The controller writes an uploaded PDF a moment after the upload call returns. The upload
   tool waits until it can read the file back and compares it with what it sent before it
   touches the file it replaces.

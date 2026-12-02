@@ -2,6 +2,24 @@
 
 ### 2026-12-02
 
+- **0.2.0, tools for the actions that had none**: `vaka_door_status` (live state of the
+  doors), `vaka_door_control` (unlock for a moment, leave unlocked, lock again),
+  `vaka_alarms` and `vaka_ack_alarm`, `vaka_set_clock`, `vaka_backup` (makes the backup and
+  saves the file). Until now these went through `vaka_raw`, where the caller had to know
+  the exact call. Door control and backup read the controller's answer from its websocket,
+  for which the client got a small websocket implementation of its own (standard library
+  only). `vaka_door_control` refuses doors that have remote control switched off in Vaka.
+- **0.2.0, known and left open**: door control, acknowledging an alarm, setting the clock
+  and starting a backup have never been sent to a real controller. Their calls are copied
+  from the web app's code and tested against a stand-in. Run against a real controller,
+  read-only: the websocket, the state of all doors, the alarm list and the previews.
+- **0.2.0, a query parameter may be named `method`**: `Vaka.call`, `get`, `put`, `post` and
+  `delete` took the request method and path as ordinary arguments, so a query parameter
+  with one of those names crashed the call. `door_control` has one, which made it
+  unreachable through `vaka_raw` with `params` as well.
+- **0.2.0, first call after a pause**: the kept session now checks the connection with a
+  read before the next tool does its work, so a write is never the call that finds the
+  controller has closed the connection. `fetch_file` takes names with spaces.
 - **0.1.2, one login per burst of work**: the server logged in and out of Vaka for every
   tool call, and Vaka writes each login and logout to its event log, so four calls left
   eight lines there. The login is now kept for the calls that follow and ended after

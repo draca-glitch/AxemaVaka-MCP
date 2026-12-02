@@ -62,7 +62,7 @@ the MCP goes through a preview first, because this system opens real doors.
 | `vaka_events` | read | The access and event log for a period, with a text filter |
 | `vaka_bookings` | read | Bookings of bookable objects (laundry room and the like) |
 | `vaka_files` | read | Files of the info centre and the playlist slots that show each |
-| `vaka_download_file` | read | Save a stored PDF to a local path |
+| `vaka_download_file` | read | Save a stored PDF into the download directory on the machine the server runs on |
 | `vaka_update` | write | Change fields on one record of a table |
 | `vaka_create` | write | Create a record in a table (person, booking, playlist item ...) |
 | `vaka_delete` | write | Delete one record |
@@ -100,7 +100,7 @@ them like any other write:
 
 Unit tests run against a stand-in server that speaks the same protocol (`tests/`). "Live"
 means run against a real controller, an Axema B60 with Vaka 5.12.0001, on 2026-12-02 with
-the code of version 0.1.0.
+the code of version 0.1.0; the download tool was run again with 0.1.1.
 
 | Function | Unit tests | Live |
 |---|---|---|
@@ -219,6 +219,9 @@ sends, then send the same. It needs Node and `playwright-core`; setup is in the 
 
 - Person records hold PINs and personal data, and the event log shows who passed where.
   Decide what your agent may keep and say so in its instructions.
+- Tool arguments come from a model, so the server does not trust them: a table name has to
+  be one of the real tables, a raw path a plain one, and a download lands in the download
+  directory under a plain file name, never over an existing file.
 - The `vaka` command and the Python class are for people and scripts. Their only guard is
   `--write`: no preview, no audit log.
 - The two-step write makes sure a preview happened and that nothing changed since. Whether

@@ -318,8 +318,15 @@ def t_find_person(a):
                          'main_item_record': p.get('main_item_record')} for p in hits[:50]]}
 
 
+def known_table(table):
+    """The table name becomes part of the request path, so it has to be one of the real ones."""
+    if table not in TABLES:
+        raise VakaError(f'unknown table {table!r}. Tables: {", ".join(TABLES)}')
+    return table
+
+
 def t_get(a):
-    table, rid = a['table'], int(a['id'])
+    table, rid = known_table(a['table']), int(a['id'])
     reveal = bool(a.get('reveal_codes'))
     with session() as v:
         rec = get_one(v, table, rid)
@@ -344,7 +351,7 @@ def t_get(a):
 
 
 def t_list(a):
-    table = a['table']
+    table = known_table(a['table'])
     limit = int(a.get('limit', 200))
     with session() as v:
         rows = fetch_all(v, table, **(a.get('filters') or {}))
@@ -424,15 +431,27 @@ def t_files(a):
 
 
 def t_download_file(a):
-    rid, path = int(a['id']), os.path.expanduser(a['path'])
-    if os.path.exists(path) and not a.get('overwrite'):
-        raise VakaError(f'{path} exists; pass overwrite=true to replace it')
+    """Saves into the download directory only, under a plain file name, and never over an
+    existing file: a read tool must not be a way to write anywhere else on this machine."""
+    rid = int(a['id'])
     with session() as v:
         rec = get_one(v, 'genericfile', rid)
         if rec.get('type') != FILE_PDF or not rec.get('source'):
             raise VakaError(f'file {rid} is a {FILE_TYPES.get(rec.get("type"), rec.get("type"))}: this tool only saves PDFs')
         data = v.fetch_file(rec['source'])
-    with open(path, 'wb') as fh:
+    name = os.path.basename(str(a.get('name') or rec.get('displayname') or f'file-{rid}.pdf'))
+    if name in ('', '.', '..') or name.startswith('.'):
+        raise VakaError(f'{name!r} is not a usable file name')
+    if not name.lower().endswith('.pdf'):
+        name += '.pdf'
+    folder = cfg().download_dir
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    path = os.path.join(folder, name)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    except FileExistsError:
+        raise VakaError(f'{path} exists already; give another name') from None
+    with os.fdopen(fd, 'wb') as fh:
         fh.write(data)
     return {'id': rid, 'display_name': rec.get('displayname'), 'saved_to': path, 'bytes': len(data),
             'sha256': hashlib.sha256(data).hexdigest()}
@@ -657,8 +676,8 @@ TOOLS = [
     ('vaka_bookings', 'Bookings (reservations of bookable objects such as a laundry room) with local times and the booking person. Future only unless include_past.',
      {'include_past': BOOL}, [], t_bookings),
     ('vaka_files', 'Files of the info centre (PDFs, web links, clock, tenant list) with the playlist slots that show each.', {}, [], t_files),
-    ('vaka_download_file', 'Save the stored content of an info centre file (a PDF) to a local path.',
-     {'id': INT, 'path': STR, 'overwrite': BOOL}, ['id', 'path'], t_download_file),
+    ('vaka_download_file', 'Save a PDF of the info centre into the download directory of this machine. name is a plain file name (default: the name shown in Vaka); an existing file is never overwritten. Returns where it was saved.',
+     {'id': INT, 'name': STR}, ['id'], t_download_file),
     ('vaka_update', 'WRITE. Change fields on one record of any table (partial record, snake_case field names as vaka_get returns them). Two-step.',
      {'table': {'type': 'string', 'enum': WRITABLE}, 'id': INT, 'fields': OBJ, 'confirm_token': TOKEN, 'reveal_codes': REVEAL},
      ['table', 'id', 'fields'], t_update),

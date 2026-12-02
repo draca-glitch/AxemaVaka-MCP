@@ -2,6 +2,14 @@
 
 ### 2026-12-02
 
+- **0.1.1, three holes closed the day 0.1.0 went up**: found by a security review of the
+  first commit. (1) `vaka_get` and `vaka_list` put the table name into the request path
+  without checking it, so a name like `door/../../command` could have reached an action path
+  without the preview; the name now has to be one of the real tables. (2)
+  `vaka_download_file` wrote to any path it was given and could overwrite; it now saves
+  into the download directory (`VAKA_DOWNLOAD_DIR`) under a plain file name, mode 600, and
+  never over an existing file. Its arguments changed from `path`/`overwrite` to `name`. (3)
+  `Vaka.fetch_file` accepted `..` in the file name; it now takes plain name segments only.
 - **First version, 0.1.0**: the Vaka client and MCP server that had been built in place on
   one server, made into a package anyone can install. Nothing site-specific is left in the
   code: where the controller is and who logs in come from two files, `settings.env` and

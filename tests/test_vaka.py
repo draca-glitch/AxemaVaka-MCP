@@ -109,6 +109,13 @@ class ClientTest(Base):
             self.assertEqual(client.main(['put', 'database/door', '{"id": 0}']), 2)
         self.assertEqual(self.stub.logins, 0)
 
+    def test_fetch_file_stays_under_files(self):
+        with Vaka() as v:
+            for sneaky in ('../admin/web_client/command', 'a/../../x', '/etc/passwd', 'a b', '..', 'x/./y', ''):
+                with self.assertRaisesRegex(VakaError, 'not a file name'):
+                    v.fetch_file(sneaky)
+        self.assertEqual([r for r in self.stub.requests if 'command' in r[1]], [])
+
     def test_missing_settings_named(self):
         with self.assertRaisesRegex(VakaError, 'VAKA_URL, VAKA_USER, VAKA_PASS not set'):
             load_config(environ={'HOME': self.tmp.name})
@@ -235,6 +242,17 @@ class ServerTest(Base):
         preview = server.t_door_in_accessgroup(args)
         server.t_door_in_accessgroup(dict(args, confirm_token=preview['confirm_token']))
         self.assertEqual(self.stub.tables['accessgroup'][5]['door_bitmap_timegroup_0'][0], 0b110)
+
+    def test_table_name_cannot_carry_a_path(self):
+        for sneaky in ('door/../../command', '../command', 'door?x=1', 'Door', ''):
+            for tool in (server.t_get, server.t_list):
+                with self.assertRaisesRegex(VakaError, 'unknown table'):
+                    tool({'table': sneaky, 'id': 0})
+            for tool in (server.t_update, server.t_create, server.t_delete):
+                with self.assertRaisesRegex(VakaError, 'not writable'):
+                    tool({'table': sneaky, 'id': 0, 'fields': {}})
+        self.assertEqual(self.stub.requests, [])
+        self.assertEqual(self.stub.logins, 0)
 
     def test_unknown_field_and_read_only_table(self):
         with self.assertRaisesRegex(VakaError, 'unknown field'):
@@ -364,17 +382,29 @@ class FileTest(Base):
         self.assertIn('"playlistitem": 1, "slot": "file_id_s3_f1"', done['warning'])
 
     def test_download(self):
-        out = os.path.join(self.tmp.name, 'copy.pdf')
-        got = server.t_download_file({'id': 7, 'path': out})
-        self.assertEqual(got['bytes'], 18)
-        with open(out, 'rb') as fh:
+        folder = os.path.join(self.tmp.name, '.local', 'state', 'axema-vaka', 'downloads')
+        got = server.t_download_file({'id': 7})
+        self.assertEqual((got['bytes'], got['saved_to']), (18, os.path.join(folder, 'rules.pdf')))
+        with open(got['saved_to'], 'rb') as fh:
             self.assertEqual(fh.read(), b'%PDF-1.4 old rules')
-        with self.assertRaisesRegex(VakaError, 'exists'):
-            server.t_download_file({'id': 7, 'path': out})
+        self.assertEqual(os.stat(got['saved_to']).st_mode & 0o777, 0o600)
+        with self.assertRaisesRegex(VakaError, 'exists already'):
+            server.t_download_file({'id': 7})
+        # a name cannot point anywhere else: only its last part is used, inside the download directory
+        target = os.path.join(self.tmp.name, 'authorized_keys')
+        got = server.t_download_file({'id': 7, 'name': '../../../../authorized_keys'})
+        self.assertEqual(got['saved_to'], os.path.join(folder, 'authorized_keys.pdf'))
+        self.assertFalse(os.path.exists(target))
+        os.symlink(target, os.path.join(folder, 'link.pdf'))
+        with self.assertRaises((VakaError, OSError)):
+            server.t_download_file({'id': 7, 'name': 'link.pdf'})
+        self.assertFalse(os.path.exists(target))
+        with self.assertRaisesRegex(VakaError, 'not a usable file name'):
+            server.t_download_file({'id': 7, 'name': '.bashrc'})
         key = self.stub.add('genericfile', displayname='', type=12, source='k')
         self.stub.files['k'] = b'-----BEGIN PRIVATE KEY-----'
         with self.assertRaisesRegex(VakaError, 'only saves PDFs'):
-            server.t_download_file({'id': key, 'path': os.path.join(self.tmp.name, 'key.pem')})
+            server.t_download_file({'id': key, 'name': 'key.pem'})
         self.assertEqual(server.t_get({'table': 'genericfile', 'id': 7})['displayname'], 'rules.pdf')
 
     def test_changed_file_needs_a_new_preview(self):

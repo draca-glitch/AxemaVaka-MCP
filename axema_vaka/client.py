@@ -32,6 +32,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import socket
 import ssl
 import sys
@@ -42,6 +43,7 @@ VAKA_EPOCH = 946684800                 # 2000-01-01T00:00:00Z as unix time
 DEFAULT_SETTINGS_FILE = '~/.config/axema-vaka/settings.env'
 DEFAULT_SECRETS_FILE = '~/.config/axema-vaka/secrets.env'
 LOOPBACK = {'127.0.0.1', 'localhost', '::1'}
+FILE_SEGMENT = re.compile(r'[A-Za-z0-9._-]+')        # one path segment under /files/
 GATEWAY_HINT = (' (the web admin backend on the controller is not answering; the controller itself '
                 'may still be running doors. Restarting the controller has brought it back before)')
 
@@ -80,6 +82,7 @@ class Config:
     tz_name: str = ''
     lang: str = 'en'
     audit_dir: str = ''
+    download_dir: str = ''
     timeout: float = 20.0
     allow_http: bool = False
 
@@ -97,6 +100,9 @@ class Config:
         if not self.audit_dir:
             state = os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state')
             self.audit_dir = os.path.join(state, 'axema-vaka', 'audit')
+        if not self.download_dir:
+            state = os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state')
+            self.download_dir = os.path.join(state, 'axema-vaka', 'downloads')
 
     @property
     def tz(self):
@@ -139,6 +145,7 @@ def load_config(settings_file=None, secrets_file=None, environ=None):
         connect_ip=values.get('VAKA_CONNECT_IP', ''), ca_file=os.path.expanduser(values.get('VAKA_CA_FILE', '')),
         tz_name=values.get('VAKA_TZ', ''), lang=values.get('VAKA_LANG', 'en'),
         audit_dir=os.path.expanduser(values.get('VAKA_AUDIT_DIR', '')),
+        download_dir=os.path.expanduser(values.get('VAKA_DOWNLOAD_DIR', '')),
         timeout=float(values.get('VAKA_TIMEOUT', 20)), allow_http=values.get('VAKA_ALLOW_HTTP') == '1')
 
 
@@ -323,7 +330,10 @@ class Vaka:
     def fetch_file(self, source):
         """Bytes of a stored file from <origin>/files/<source>; source is genericfile.source
         for a PDF, or backup/<name> for a backup."""
-        path = '/files/' + urllib.parse.quote(str(source).lstrip('/'))
+        parts = str(source).split('/')
+        if not all(FILE_SEGMENT.fullmatch(part) and part.strip('.') for part in parts):
+            raise VakaError(f'{source!r} is not a file name the controller would give out')
+        path = '/files/' + '/'.join(parts)
         status, data = self._request('GET', path, raw=True, absolute=True)
         if status != 200:
             raise VakaError(f'GET {path} -> HTTP {status}{self._hint(status)}', status, data[:300].decode('utf-8', 'replace'))

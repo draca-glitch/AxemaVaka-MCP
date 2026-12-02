@@ -31,7 +31,9 @@ function readEnvFile(file) {
 }
 
 function loadConfig() {
-  const dir = path.join(os.homedir(), '.config', 'axema-vaka');
+  const profile = process.env.VAKA_PROFILE || '';
+  if (profile && !/^[A-Za-z0-9._-]+$/.test(profile)) throw new Error('VAKA_PROFILE is not a plain name');
+  const dir = path.join(os.homedir(), '.config', 'axema-vaka', profile);
   const secretsFile = process.env.VAKA_SECRETS || path.join(dir, 'secrets.env');
   if (fs.existsSync(secretsFile) && (fs.statSync(secretsFile).mode & 0o077)) {
     throw new Error(`${secretsFile} holds the operator password and is readable by others: chmod 600 it`);

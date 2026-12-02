@@ -105,7 +105,7 @@ Some things the app does are actions, not records:
 | Unlock a door for a moment, leave it unlocked, lock it again | `vaka_door_control` | built from the web app's calls; **never sent to a real door** |
 | List and acknowledge alarms | `vaka_alarms`, `vaka_ack_alarm` | listing run for real (there were none); acknowledging never sent |
 | Set the controller's clock | `vaka_set_clock` | preview run for real; setting never sent |
-| Make a backup and fetch the file | `vaka_backup` | preview run for real; a backup never started |
+| Make a backup and fetch the file | `vaka_backup` | run against a real controller: 20 seconds, a 5.8 MB file |
 | Set the time zone | none, `vaka_raw`: `PUT set_time_zone` | call shape known, never run |
 | Blacklists, offline doors and profiles | none, `vaka_raw` | not looked at |
 | Person photos, pictures of booking objects | none | the app resizes pictures itself before sending them; not done here, and `vaka_raw` carries text only |
@@ -122,7 +122,8 @@ real use is the test.
 Unit tests run against a stand-in server that speaks the same protocol (`tests/`). "Live"
 means run against a real controller, an Axema B60 with Vaka 5.12.0001, on 2026-12-02 with
 the code of version 0.1.0; the download tool was run again with 0.1.1, events, bookings and
-the kept session with 0.1.2, the door, alarm, clock and backup tools with 0.2.0.
+the kept session with 0.1.2, the door, alarm and clock tools with 0.2.0, the backup with
+0.3.0.
 
 | Function | Unit tests | Live |
 |---|---|---|
@@ -130,6 +131,7 @@ the kept session with 0.1.2, the door, alarm, clock and backup tools with 0.2.0.
 | One login kept across tool calls, logged out when idle, replaced when the box ended it | yes | kept across calls: yes |
 | No session or socket left behind after a failed login | yes | no |
 | Settings and secrets files, permission check, environment override | yes | yes |
+| Profiles: separate files, write log and downloads per system | yes | no |
 | Clear error when the box or its web backend is down | yes | no |
 | `vaka_whoami` | yes | yes |
 | `vaka_find_person` | yes | yes |
@@ -156,7 +158,7 @@ the kept session with 0.1.2, the door, alarm, clock and backup tools with 0.2.0.
 | `vaka_alarms` | yes | yes (none to list) |
 | `vaka_ack_alarm` | yes | no |
 | `vaka_set_clock` | yes | preview only |
-| `vaka_backup` | yes | preview only |
+| `vaka_backup` | yes | yes: backup made and file saved |
 | `vaka_raw` table read | yes | yes |
 | `vaka_raw` action behind the preview | yes | preview only |
 | `vaka export-events` | yes | no (the client it was ported from exported 13 months on the same box) |
@@ -195,6 +197,27 @@ refuses to read it if anyone else can:
 
 A `VAKA_*` variable in the process environment overrides both files. All settings are
 listed in `settings.env.example`.
+
+### Several Vaka systems
+
+One server looks after one Vaka system. For several, say one per customer, give each a
+profile: a folder of its own with its two files.
+
+    ~/.config/axema-vaka/north/settings.env
+    ~/.config/axema-vaka/north/secrets.env
+    ~/.config/axema-vaka/south/settings.env
+    ~/.config/axema-vaka/south/secrets.env
+
+and register one server per profile:
+
+    claude mcp add vaka-north --env VAKA_PROFILE=north -- vaka-mcp
+    claude mcp add vaka-south --env VAKA_PROFILE=south -- vaka-mcp
+
+Each server then has its own login, its own write log and record copies
+(`~/.local/state/axema-vaka/north/audit`) and its own downloads, and tells the agent which
+system it is. The agent sees two separate sets of tools, so a door command cannot reach the
+wrong customer's controller through a mistyped argument. From a shell:
+`vaka --profile north whoami`.
 
 ### Where the controller is
 

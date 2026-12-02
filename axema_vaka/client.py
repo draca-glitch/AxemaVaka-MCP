@@ -14,8 +14,9 @@ CLI (python3 -m axema_vaka, or the `vaka` command when installed):
 
 Settings come from ~/.config/axema-vaka/settings.env (or VAKA_SETTINGS), the operator
 login from ~/.config/axema-vaka/secrets.env (or VAKA_SECRETS, must be mode 600); VAKA_*
-variables in the process environment win over both. See settings.env.example and
-secrets.env.example.
+variables in the process environment win over both. With VAKA_PROFILE=<name> both files are
+read from ~/.config/axema-vaka/<name>/ and the write log and downloads go to a folder of
+that name: one profile per Vaka system. See settings.env.example and secrets.env.example.
 
 Protocol (Vaka 5.12, read out of the web app's own code):
     GET session/get_nonce                  -> {"nonce": "<32 hex>"}
@@ -43,8 +44,7 @@ import urllib.parse
 import zoneinfo
 
 VAKA_EPOCH = 946684800                 # 2000-01-01T00:00:00Z as unix time
-DEFAULT_SETTINGS_FILE = '~/.config/axema-vaka/settings.env'
-DEFAULT_SECRETS_FILE = '~/.config/axema-vaka/secrets.env'
+CONFIG_DIR = '~/.config/axema-vaka'       # settings.env and secrets.env live here, or in <profile>/ below it
 LOOPBACK = {'127.0.0.1', 'localhost', '::1'}
 BAD_FILE_SEGMENT = re.compile(r'[/\\\x00-\x1f]')         # what one path segment under /files/ may not hold
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
@@ -89,6 +89,7 @@ class Config:
     download_dir: str = ''
     timeout: float = 20.0
     session_idle: float = 300.0
+    profile: str = ''
     allow_http: bool = False
 
     def __post_init__(self):
@@ -102,12 +103,11 @@ class Config:
         if self.scheme == 'http' and not (self.allow_http or (self.connect_ip or self.host) in LOOPBACK):
             raise VakaError('VAKA_URL is plain http: refused, because every call would carry the session '
                             'in the clear. Use https, or set VAKA_ALLOW_HTTP=1 if that really is intended')
-        if not self.audit_dir:
-            state = os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state')
-            self.audit_dir = os.path.join(state, 'axema-vaka', 'audit')
-        if not self.download_dir:
-            state = os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state')
-            self.download_dir = os.path.join(state, 'axema-vaka', 'downloads')
+        # one Vaka system per profile: its own write log, record copies and downloads
+        state = os.path.join(os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state'),
+                             'axema-vaka', self.profile)
+        self.audit_dir = self.audit_dir or os.path.join(state, 'audit')
+        self.download_dir = self.download_dir or os.path.join(state, 'downloads')
 
     @property
     def tz(self):
@@ -134,12 +134,18 @@ def load_config(settings_file=None, secrets_file=None, environ=None):
     can be read by anyone, secrets (the operator login) must be private to the owner. A
     VAKA_* variable in the process environment overrides both."""
     environ = os.environ if environ is None else environ
-    secrets_path, secrets = _read_optional(secrets_file or environ.get('VAKA_SECRETS'), DEFAULT_SECRETS_FILE)
+    profile = environ.get('VAKA_PROFILE', '')
+    if profile and (not re.fullmatch(r'[A-Za-z0-9._-]+', profile) or not profile.strip('.')):
+        raise VakaError(f'VAKA_PROFILE {profile!r} is not a plain name (letters, digits, dot, dash, underscore)')
+    folder = os.path.join(CONFIG_DIR, profile)
+    secrets_path, secrets = _read_optional(secrets_file or environ.get('VAKA_SECRETS'), os.path.join(folder, 'secrets.env'))
     if secrets and os.stat(secrets_path).st_mode & 0o077:
         raise VakaError(f'{secrets_path} holds the operator password and is readable by others: chmod 600 it')
-    settings_path, settings = _read_optional(settings_file or environ.get('VAKA_SETTINGS'), DEFAULT_SETTINGS_FILE)
+    settings_path, settings = _read_optional(settings_file or environ.get('VAKA_SETTINGS'), os.path.join(folder, 'settings.env'))
     if 'VAKA_PASS' in settings:
         raise VakaError(f'VAKA_PASS is in the settings file {settings_path}: move it to the secrets file {secrets_path}')
+    if 'VAKA_PROFILE' in settings or 'VAKA_PROFILE' in secrets:
+        raise VakaError('VAKA_PROFILE chooses which files are read, so it cannot be set inside them: set it in the environment')
     values = {**secrets, **settings}
     values.update({k: v for k, v in environ.items() if k.startswith('VAKA_') and v})
     missing = [k for k in ('VAKA_URL', 'VAKA_USER', 'VAKA_PASS') if not values.get(k)]
@@ -152,7 +158,7 @@ def load_config(settings_file=None, secrets_file=None, environ=None):
         audit_dir=os.path.expanduser(values.get('VAKA_AUDIT_DIR', '')),
         download_dir=os.path.expanduser(values.get('VAKA_DOWNLOAD_DIR', '')),
         timeout=float(values.get('VAKA_TIMEOUT', 20)), allow_http=values.get('VAKA_ALLOW_HTTP') == '1',
-        session_idle=float(values.get('VAKA_SESSION_IDLE', 300)))
+        session_idle=float(values.get('VAKA_SESSION_IDLE', 300)), profile=profile)
 
 
 def _md5(text):
@@ -545,6 +551,9 @@ def export_months(out_dir, months, lang=None, config=None):
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    if len(args) >= 2 and args[0] == '--profile':
+        os.environ['VAKA_PROFILE'] = args[1]
+        args = args[2:]
     if args and args[0] == 'export-events':
         if len(args) < 2:
             print('usage: vaka export-events <out_dir> [months=13]', file=sys.stderr)
@@ -557,7 +566,8 @@ def main(argv=None):
     write = '--write' in args
     if write:
         args.remove('--write')
-    usage = "usage: vaka whoami | get <path> | put|post|delete <path> '<json>' --write | export-events <out_dir> [months]"
+    usage = ("usage: vaka [--profile <name>] whoami | get <path> | put|post|delete <path> '<json>' --write "
+             '| export-events <out_dir> [months]')
     if not args or args[0] not in ('whoami', 'get', 'put', 'post', 'delete'):
         print(usage, file=sys.stderr)
         return 2

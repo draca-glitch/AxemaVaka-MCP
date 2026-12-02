@@ -377,7 +377,8 @@ def repoint(v, refs, new_id):
 # ---------------------------------------------------------------- read tools
 def t_whoami(a):
     with session() as v:
-        return {'operator_session': redact(v.session), 'check_logged_in': v.get('check_logged_in')}
+        return {'profile': cfg().profile or None, 'controller': cfg().host,
+                'operator_session': redact(v.session), 'check_logged_in': v.get('check_logged_in')}
 
 
 def t_find_person(a):
@@ -872,7 +873,7 @@ def t_backup(a):
     notes = str(a.get('notes') or '')
     with session() as v:
         system = get_one(v, 'system', 0)
-        plan = {'system': system.get('name'), 'last_backup': local(system.get('last_backup_time')), 'notes': notes,
+        plan = {'system': system.get('name'), 'notes': notes,
                 'would': f'make the controller write a backup and save the file into {cfg().download_dir}'}
         expected = fingerprint('backup', notes)
         if not a.get('confirm_token'):
@@ -1005,7 +1006,11 @@ def handle(req):
     method, rid = req.get('method'), req.get('id')
     if method == 'initialize':
         ver = (req.get('params') or {}).get('protocolVersion') or '2025-06-18'
-        return {'protocolVersion': ver, 'capabilities': {'tools': {}}, 'serverInfo': SERVER_INFO, 'instructions': INSTRUCTIONS}
+        profile = os.environ.get('VAKA_PROFILE', '')
+        which = (f"This server is the Vaka system of profile '{profile}'; other systems have servers of their own. "
+                 if profile else '')
+        return {'protocolVersion': ver, 'capabilities': {'tools': {}}, 'instructions': which + INSTRUCTIONS,
+                'serverInfo': dict(SERVER_INFO, name=f'axema-vaka-{profile}' if profile else SERVER_INFO['name'])}
     if method == 'ping':
         return {}
     if method == 'tools/list':

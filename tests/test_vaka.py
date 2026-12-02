@@ -118,6 +118,31 @@ class ClientTest(Base):
                     v.fetch_file(sneaky)
         self.assertEqual([r for r in self.stub.requests if 'command' in r[1]], [])
 
+    def test_profiles_keep_systems_apart(self):
+        for name, url in (('north', 'https://north.example.com/admin'), ('south', 'https://south.example.com/admin')):
+            folder = os.path.join(self.tmp.name, '.config', 'axema-vaka', name)
+            os.makedirs(folder)
+            with open(os.path.join(folder, 'settings.env'), 'w') as fh:
+                fh.write(f'VAKA_URL={url}\n')
+            with open(os.path.join(folder, 'secrets.env'), 'w') as fh:
+                fh.write(f'VAKA_USER=agent@{name}.example.com\nVAKA_PASS=pw-{name}\n')
+            os.chmod(os.path.join(folder, 'secrets.env'), 0o600)
+        home = {'HOME': self.tmp.name}
+        with mock.patch.dict(os.environ, home, clear=True):
+            north = load_config(environ=dict(home, VAKA_PROFILE='north'))
+            south = load_config(environ=dict(home, VAKA_PROFILE='south'))
+        self.assertEqual((north.host, north.password, south.host, south.password),
+                         ('north.example.com', 'pw-north', 'south.example.com', 'pw-south'))
+        state = os.path.join(self.tmp.name, '.local', 'state', 'axema-vaka')
+        self.assertEqual((north.audit_dir, north.download_dir, south.audit_dir),
+                         (os.path.join(state, 'north', 'audit'), os.path.join(state, 'north', 'downloads'),
+                          os.path.join(state, 'south', 'audit')))
+        for bad in ('../north', 'a/b', '..', 'a b'):
+            with self.assertRaisesRegex(VakaError, 'not a plain name'):
+                load_config(environ=dict(home, VAKA_PROFILE=bad))
+        with self.assertRaisesRegex(VakaError, 'VAKA_URL, VAKA_USER, VAKA_PASS not set .*axema-vaka/west/settings.env'):
+            load_config(environ=dict(home, VAKA_PROFILE='west'))
+
     def test_missing_settings_named(self):
         with self.assertRaisesRegex(VakaError, 'VAKA_URL, VAKA_USER, VAKA_PASS not set'):
             load_config(environ={'HOME': self.tmp.name})
@@ -375,7 +400,7 @@ class ServerTest(Base):
 class ActionTest(Base):
     def setUp(self):
         super().setUp()
-        self.stub.add('system', id=0, name='Test House', ntp_activated=0, last_backup_time=0)
+        self.stub.add('system', id=0, name='Test House', ntp_activated=0)
         self.stub.add('door', id=3, name='Front door', allow_pc_remote_control=1, open_time=7)
         self.stub.add('door', id=57, name='Garage', allow_pc_remote_control=1, open_time=5)
         self.stub.add('door', id=4, name='Vault', allow_pc_remote_control=0, open_time=5)
@@ -598,6 +623,10 @@ class ProtocolTest(Base):
     def test_handshake_and_tool_list(self):
         init = server.handle({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-06-18'}})
         self.assertEqual(init['serverInfo']['name'], 'axema-vaka')
+        with mock.patch.dict(os.environ, {'VAKA_PROFILE': 'north'}):
+            named = server.handle({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize'})
+        self.assertEqual(named['serverInfo']['name'], 'axema-vaka-north')
+        self.assertIn("profile 'north'", named['instructions'])
         self.assertIsNone(server.handle({'jsonrpc': '2.0', 'method': 'notifications/initialized'}))
         tools = server.handle({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})['tools']
         self.assertEqual(len(tools), len(server.TOOLS))

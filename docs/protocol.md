@@ -125,7 +125,7 @@ do something, also with GET.
 | `export_events?xsrf_token=<XSRF cookie>&from=&to=&lang=` | read; CSV of the event log, see below |
 | `door_control?domain=&door=&method=&guid=` | PUT, body `{}`. `domain` = door id // 50, `door` = door id % 50 (50 doors per domain), `method`: 1 unlock for the door's open time, 2 unlock and stay unlocked, 3 lock again, `guid`: a UUID the caller makes up; the answer on the websocket carries it. The app only offers this for doors with `allow_pc_remote_control` = 1. From the app, never run by us |
 | `command?type=1&...` | GET that makes the controller take a photo. From the app |
-| `backup?notes=&flags=0` | GET that starts a backup. Progress and the file's name come on the websocket; the file is then under `/files/backup/<name>`, see below. From the app, never run by us |
+| `backup?notes=&flags=0` | GET that starts a backup. Progress and the file's name come on the websocket; the file is then under `/files/backup/<name>`, see below. Measured: 20 seconds for a system with a few hundred persons, the file is a zip archive, and `last_backup_time` in the system record does not change |
 | `event_ack?event_id=<sequence number>` | GET that acknowledges an alarm. From the app, never run by us |
 | `set_time?vaka_time=`, `set_time_zone` | PUT, empty body, values as query parameters. From the app |
 | `reservation_helper`, `vaka_online`, `external_system`, `offline_doors`, `offline_door_members`, `profiles`, `export_offline_config`, `offline_import_config`, `door_group`, `time_schedule`, `blacklist`, `persons_blacklist`, `global_blacklist`, `blacklist_card` | not looked at |
@@ -146,7 +146,7 @@ ways (measured: it opens, and `door_state` answers).
 |---|---|
 | `{"subscribe": "door_state", "door_id": N}` | at once, and on every change: `{"door_state": {"door_id": N, "online": true, "open": false, "unlocked": false, "alert": false, "alarm_activated_side_a": false, "alarm_activated_side_b": false, "bistable_open": false, "unlocktime": false}}` (measured) |
 | `{"subscribe": "door_control_response_events"}` | for each door command: `{"guid": ..., "statuscode": N, "door": ..., "domain": ...}`. Status: 1 accepted (more follows), 2 refused, 3 executed, 4 denied, 5 denied by security level, 6 denied by time schedule, 7 not authorised, 8 denied because the alarm is armed, 9 client error, 10 server error (from the app) |
-| `{"subscribe": "backup_events"}` | during a backup: `{"status_msg": "progress", "percent": "NN"}`, then `{"status_msg": "start_file_download", "filename": ...}`. The file to fetch is `/files/backup/<first two dash-separated parts of that filename>-<name of the system record>.bak` (from the app) |
+| `{"subscribe": "backup_events"}` | during a backup: `{"status_msg": "progress", "percent": "NN"}`, then `{"status_msg": "start_file_download", "filename": ...}`. The file to fetch is `/files/backup/<first two dash-separated parts of that filename>-<name of the system record>.bak` (measured) |
 | `{"unsubscribe": "<channel>"}` | |
 
 It also pushes events, fault reports and which doors are offline without being asked.

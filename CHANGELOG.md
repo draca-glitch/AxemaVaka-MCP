@@ -2,6 +2,17 @@
 
 ### 2026-12-02
 
+- **0.3.0, profiles for several Vaka systems**: `VAKA_PROFILE=<name>` makes a server read
+  `~/.config/axema-vaka/<name>/settings.env` and `secrets.env` and keep its write log,
+  record copies and downloads under `~/.local/state/axema-vaka/<name>/`. One server per
+  system was possible before with `VAKA_SETTINGS` and `VAKA_SECRETS`, but the write logs
+  and downloads of all of them landed in the same folders unless each settings file moved
+  them. The server names itself after its profile and says so to the agent;
+  `vaka --profile <name>` does the same from a shell.
+- **0.3.0, `vaka_backup` has run for real**: one backup made on a real controller and the
+  file fetched (20 seconds, 5.8 MB). Door control, acknowledging an alarm and setting the
+  clock are still unsent. The preview no longer shows `last_backup_time` from the system
+  record: that field did not change after the backup, so it is not the time of the last one.
 - **0.2.0, tools for the actions that had none**: `vaka_door_status` (live state of the
   doors), `vaka_door_control` (unlock for a moment, leave unlocked, lock again),
   `vaka_alarms` and `vaka_ack_alarm`, `vaka_set_clock`, `vaka_backup` (makes the backup and

@@ -1,5 +1,69 @@
 # Changelog
 
+### 2026-12-10
+
+- **0.4.0, changes are switched off until the settings file says otherwise**: nothing that
+  changes the door system is sent, by an MCP tool or by the `vaka` command, unless the line
+  `VAKA_WRITES=1` stands in the settings file of that system, a plain file that group and
+  others cannot write. The environment, the secrets file (where the line is now an error)
+  and tool arguments do not count. The file is read again at every preview and right before
+  every send, so removing the line stops a running server. While off, previews still work,
+  say so and carry no token. **Setting up an existing install needs that line added**, or
+  every write is refused.
+- **0.4.0, a change is sent once and never repeated**: before, a 401 or 409 answer to a
+  change made the client log in again and send it a second time, and a GET that makes the
+  controller act (`backup`, `event_ack`, `command`) was resent after a cut connection. Now
+  every changing request, whatever its method, goes out once, on a fresh connection, after
+  the session was checked with a read. Its outcome is accepted, refused (4xx), not sent (no
+  connection) or unknown: a cut connection, a redirect, a 5xx, a non-JSON or empty unframed
+  answer, or a create answer without the new id. Unknown is reported as "may or may not have
+  been applied"; the CLI exits 3 on it.
+- **0.4.0, audit line before every send**: one line `sending` is written and synced to
+  `audit.jsonl` before every changing request (no line, no send), then one outcome line,
+  then the read-back. The CLI and the Python class log their changes too now. Every line,
+  preview and result names the profile and the controller. When a tool call sent something
+  and then failed, its error lists what was sent.
+- **0.4.0, tokens bound to what the preview showed**: a newer preview of the same target
+  retires older tokens. Door control is bound to the door's id, name, open time and the
+  action; updates (door code, PIN, password, door in access group included) to the
+  record's identity as well as the touched fields; a delete to the whole record; an alarm
+  acknowledgement to the alarm; a backup to its notes; `vaka_raw` to method, path,
+  parameters and body. `vaka_set_clock` shows the absolute time it would send, is bound to
+  the difference within 5 seconds and refuses when this machine's clock jumped against the
+  monotonic clock since the preview. A token is only issued while changes are switched on.
+- **0.4.0, results say what the read-back proves**: DELETED only when the record is gone
+  (a failed read-back says the outcome is not known), CREATED only with the new id, a door
+  command EXECUTED only when the controller's answer is for that door and the door state
+  read afterwards agrees, the clock SET only when the difference is within 5 seconds, an
+  alarm ACKNOWLEDGED only when the event reads back acknowledged. A failed read-back after
+  an accepted update is reported as such instead of as an error that hid the write.
+- **0.4.0, the right system**: `vaka --profile` is honoured anywhere on the line (it was
+  ignored after the subcommand); a profile whose folder does not exist is an error; with a
+  profile, `VAKA_URL`, the login, the audit and download folders and the file paths set in
+  the environment are an error instead of overriding the profile's files; `--profile` and
+  `VAKA_PROFILE` naming different profiles is an error; the names `audit` and `downloads`
+  are refused. `vaka get` of an action path needs `--write`.
+- **0.4.0, secrets out of errors**: the login query (nonce and hashes), the XSRF token and
+  the values of password-, PIN- or code-like parameters of `vaka_raw` are hidden in errors,
+  previews, results and the audit log.
+- **0.4.0, strict arguments and a sturdier loop**: booleans must be JSON booleans, ids JSON
+  integers (no `true`, `3.0` or digits of other scripts), PINs ASCII digits; unknown
+  argument names are an error and every schema has `additionalProperties: false`; every tool
+  carries MCP annotations (`vaka_download_file` is no longer marked read-only). A tools/call
+  without an id runs nothing; non-object lines, deep nesting and ids with lone surrogates no
+  longer stop the server; paging stops after 100 pages; websocket reads have a wall
+  deadline however slowly a frame arrives; SIGTERM logs out.
+- **0.4.0, restore copies and backups**: record copies get unique names, so two writes in
+  the same second no longer overwrite the first copy. A backup whose content is not a zip
+  archive (an HTML page, nothing) is reported as failed and not saved. An upload or file
+  removal that stops half-way writes an audit line and an error saying what exists now, and
+  a new file whose content could not be stored is removed again.
+- **0.4.0, known and left open**: these guards are tested against the stand-in only. Not
+  known from a real controller: whether every action answers with framed JSON (an empty
+  unframed 200 now counts as unknown), whether a read of a deleted id returns an empty list
+  (DELETED depends on it), and whether the door command's answer carries the door and domain
+  it was sent to.
+
 ### 2026-12-02
 
 - **0.3.0, profiles for several Vaka systems**: `VAKA_PROFILE=<name>` makes a server read

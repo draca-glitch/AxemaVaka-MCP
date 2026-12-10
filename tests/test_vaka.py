@@ -20,13 +20,23 @@ class Base(unittest.TestCase):
         self.addCleanup(self.stub.close)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        self.settings = os.path.join(self.tmp.name, 'settings.env')
+        self.switch(True)
         env = {'HOME': self.tmp.name, 'VAKA_URL': self.stub.url, 'VAKA_USER': USER, 'VAKA_PASS': PASSWORD,
-               'VAKA_AUDIT_DIR': os.path.join(self.tmp.name, 'audit'), 'VAKA_TZ': 'Europe/Stockholm'}
+               'VAKA_AUDIT_DIR': os.path.join(self.tmp.name, 'audit'), 'VAKA_TZ': 'Europe/Stockholm',
+               'VAKA_SETTINGS': self.settings}
         patcher = mock.patch.dict(os.environ, env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
         server._config = None
+        server._pending.clear()
         self.addCleanup(server.close_session)
+
+    def switch(self, on, text=None, mode=0o600):
+        """The settings file with or without VAKA_WRITES=1."""
+        with open(self.settings, 'w') as fh:
+            fh.write(text if text is not None else ('VAKA_LANG=en\n' + ('VAKA_WRITES=1\n' if on else '')))
+        os.chmod(self.settings, mode)
 
     def writes(self):
         return [r for r in self.stub.requests if r[0] != 'GET']
@@ -140,6 +150,9 @@ class ClientTest(Base):
         for bad in ('../north', 'a/b', '..', 'a b'):
             with self.assertRaisesRegex(VakaError, 'not a plain name'):
                 load_config(environ=dict(home, VAKA_PROFILE=bad))
+        with self.assertRaisesRegex(VakaError, "profile 'west' has no folder"):
+            load_config(environ=dict(home, VAKA_PROFILE='west'))
+        os.makedirs(os.path.join(self.tmp.name, '.config', 'axema-vaka', 'west'))
         with self.assertRaisesRegex(VakaError, 'VAKA_URL, VAKA_USER, VAKA_PASS not set .*axema-vaka/west/settings.env'):
             load_config(environ=dict(home, VAKA_PROFILE='west'))
 
@@ -222,13 +235,16 @@ class ServerTest(Base):
         preview = server.t_create({'table': 'playlistitem', 'fields': fields})
         again = server.t_create({'table': 'playlistitem', 'fields': fields})
         self.assertNotEqual(preview['confirm_token'], again['confirm_token'])
-        server.t_create({'table': 'playlistitem', 'fields': fields, 'confirm_token': preview['confirm_token']})
-        with self.assertRaisesRegex(VakaError, 'confirm_token is not valid'):
+        with self.assertRaisesRegex(VakaError, 'confirm_token is not valid'):       # the newer preview retired it
             server.t_create({'table': 'playlistitem', 'fields': fields, 'confirm_token': preview['confirm_token']})
+        server.t_create({'table': 'playlistitem', 'fields': fields, 'confirm_token': again['confirm_token']})
+        with self.assertRaisesRegex(VakaError, 'confirm_token is not valid'):
+            server.t_create({'table': 'playlistitem', 'fields': fields, 'confirm_token': again['confirm_token']})
         self.assertEqual(len(self.stub.tables['playlistitem']), 1)
+        last = server.t_create({'table': 'playlistitem', 'fields': fields})
         with mock.patch.object(server, 'TOKEN_TTL', -1):
             with self.assertRaisesRegex(VakaError, 'confirm_token is not valid'):
-                server.t_create({'table': 'playlistitem', 'fields': fields, 'confirm_token': again['confirm_token']})
+                server.t_create({'table': 'playlistitem', 'fields': fields, 'confirm_token': last['confirm_token']})
         self.assertEqual(len(self.stub.tables['playlistitem']), 1)
 
     def test_door_code_is_written_and_stays_out_of_the_log(self):
@@ -477,12 +493,12 @@ class ActionTest(Base):
 
     def test_backup_is_made_and_saved(self):
         preview = server.t_backup({'notes': 'before the change'})
-        self.assertEqual((preview['system'], self.stub.actions), ('Test House', []))
+        self.assertEqual((preview['system_name'], self.stub.actions), ('Test House', []))
         done = server.t_backup({'notes': 'before the change', 'confirm_token': preview['confirm_token']})
         self.assertEqual(self.stub.actions, [('backup', {'notes': 'before the change', 'flags': '0'})])
         self.assertEqual(os.path.basename(done['saved_to']), '20260101-120000-Test House.bak')
         with open(done['saved_to'], 'rb') as fh:
-            self.assertEqual(fh.read(), b'BACKUP before the change')
+            self.assertEqual(fh.read(), b'PK\x03\x04BACKUP before the change')
         self.assertEqual(os.stat(done['saved_to']).st_mode & 0o777, 0o600)
         self.assertEqual(self.audit_lines()[-1]['finished'], True)
 
@@ -528,9 +544,13 @@ class FileTest(Base):
     def test_failed_upload_leaves_the_old_file_alone(self):
         preview = server.t_upload_pdf({'path': self.pdf})
         self.stub.fail_pdf_upload = True
-        with self.assertRaisesRegex(VakaError, 'upload failed, the empty record'):
+        with self.assertRaisesRegex(VakaError, 'may or may not have been applied.*"new_file": "removed again"'):
             server.t_upload_pdf({'path': self.pdf, 'confirm_token': preview['confirm_token']})
-        self.assertEqual([line['op'] for line in self.audit_lines()], ['upload_pdf_failed'])
+        states = [(line['op'], line.get('step'), line.get('state')) for line in self.audit_lines()]
+        self.assertEqual(states, [('upload_pdf', 'create the file record', 'sending'), ('upload_pdf', 'create the file record', 'accepted'),
+                                  ('upload_pdf', 'store the PDF', 'sending'), ('upload_pdf', 'store the PDF', 'unknown'),
+                                  ('upload_pdf', 'remove the new record again', 'sending'),
+                                  ('upload_pdf', 'remove the new record again', 'accepted'), ('upload_pdf_incomplete', None, None)])
         self.assertEqual(list(self.stub.tables['genericfile']), [7])
         self.assertEqual(self.stub.pdfs, {7: b'%PDF-1.4 old rules'})
         self.assertEqual(self.stub.tables['playlistitem'][0]['file_id_s1_f1'], 7)

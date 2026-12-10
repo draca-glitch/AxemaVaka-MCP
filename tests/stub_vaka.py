@@ -1,11 +1,13 @@
 """An in-process stand-in for the Vaka web admin, speaking the parts of the protocol the
 client uses: nonce login with md5 hashes, the XSRF header rule, database CRUD with filters
-and row-offset paging, PDF upload, the event export and one action path with a side effect."""
+and row-offset paging, PDF upload, the event export, the action paths the tools use, and a
+hook (intercept) for answers a real box or the network might give."""
 import base64
 import hashlib
 import http.server
 import json
 import secrets
+import socket
 import struct
 import threading
 import time
@@ -38,10 +40,12 @@ class StubVaka:
         self.door_answer = 3      # final status code sent for a door command; None = only "accepted"
         self.clock_skew = 0       # seconds the controller's clock is ahead of this machine's
         self.list_fields = {}     # table -> the fields a list row carries (the real box sends short rows)
-        self.slow_store = 0       # this many /files/ requests answer 404 first
+        self.slow_store = 0       # a file uploaded from now on answers 404 this many times first
+        self._slow = {}           # source -> 404s still to give
         self.files = {}           # source -> bytes, served under /files/
         self.page_cap = None      # unpaged lists are cut to this many rows, more_after=True
         self.logins = 0
+        self.intercept = None     # fn(handler, path, query, body) -> True when it answered (or cut) the request itself
         self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), self._handler())
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True).start()
@@ -92,6 +96,15 @@ class StubVaka:
             def log_message(self, *args):
                 pass
 
+            def cut(self):
+                """Drop the connection without an answer."""
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                self.close_connection = True
+                return True
+
             def reply(self, status, body=b'', cookies=(), ctype='application/json'):
                 if isinstance(body, (dict, list)):
                     body = json.dumps(body).encode()
@@ -108,12 +121,15 @@ class StubVaka:
                 query = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
                 length = int(self.headers.get('Content-Length') or 0)
                 body = self.rfile.read(length) if length else b''
+                if stub.intercept is not None and stub.intercept(self, parts.path, query, body):
+                    return None
                 if stub.fail_status:
                     return self.reply(stub.fail_status, b'<html>Bad Gateway</html>', ctype='text/html')
                 if parts.path.startswith('/files/'):
-                    data = stub.files.get(urllib.parse.unquote(parts.path[len('/files/'):]))
-                    if stub.slow_store > 0:           # the real box serves a new file a moment after the upload
-                        stub.slow_store -= 1
+                    source = urllib.parse.unquote(parts.path[len('/files/'):])
+                    data = stub.files.get(source)
+                    if stub._slow.get(source):        # the real box serves a new file a moment after the upload
+                        stub._slow[source] -= 1
                         data = None
                     return self.reply(200, data, ctype='application/pdf') if data is not None else self.reply(404)
                 if parts.path == '/admin/websocket/':
@@ -165,7 +181,7 @@ class StubVaka:
                     return self.reply(200, {})
                 if path == 'backup' and self.command == 'GET':
                     stub.actions.append(('backup', query))
-                    stub.files['backup/20260101-120000-' + stub.tables['system'][0]['name'] + '.bak'] = b'BACKUP ' + query['notes'].encode()
+                    stub.files['backup/20260101-120000-' + stub.tables['system'][0]['name'] + '.bak'] = b'PK\x03\x04BACKUP ' + query['notes'].encode()
                     stub.broadcast('backup_events', {'status_msg': 'progress', 'percent': '50'})
                     stub.broadcast('backup_events', {'status_msg': 'start_file_download', 'filename': '20260101-120000-whatever.bak'})
                     return self.reply(200, {})
@@ -191,6 +207,7 @@ class StubVaka:
                     if stub.corrupt_pdf_upload:
                         body = body[:-1]
                     stub.store_pdf(int(query['id']), body)
+                    stub._slow[stub.tables['genericfile'][int(query['id'])]['source']] = stub.slow_store
                     return self.reply(200, {})
                 if path.startswith('database/'):
                     return self.database(path[len('database/'):], query, body)

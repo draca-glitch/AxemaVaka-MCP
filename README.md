@@ -36,25 +36,60 @@ the MCP goes through a preview first, because this system opens real doors.
   controller, keeps that session for the tool calls that follow and logs out after five
   idle minutes (`VAKA_SESSION_IDLE`) or when it stops. Vaka writes every login and logout
   to its event log, so a login per call would fill the log. If the controller ends the
-  session in between, the server logs in again and repeats the call. Vaka allows an
+  session in between, the server logs in again and repeats a read; a change is never
+  repeated (see below), but the server checks the session with a read just before it sends
+  one, so a session that has expired is renewed before the change, never after. Vaka allows an
   operator one session at a time, so give the agent its own operator account: a login from
   here ends any session a person has open as the same operator.
 - **Reads are direct.** Tables are read through `database/<table>`. PINs, door codes,
   password hashes and any field named like a password or secret are shown as `<set>` unless
   the caller passes `reveal_codes`.
+- **Changes are switched off until you switch them on.** Nothing that changes the door
+  system is sent, by the MCP server or by the `vaka` command, unless the line
+  `VAKA_WRITES=1` stands in the settings file (`~/.config/axema-vaka/settings.env`, or
+  `<profile>/settings.env`, or the file `VAKA_SETTINGS` names when no profile is used). Only
+  that file counts: not the environment, not the secrets file, not a tool argument. The file
+  must be a plain file that group and others cannot write. It is read again at every preview
+  and right before every request that changes something, so taking the line out stops a
+  running server without a restart. While changes are off, previews still work and say so,
+  and they carry no token.
 - **Writes are two-step.** A write tool called without `confirm_token` changes nothing: it
   returns what would change and a token. Called again with the same arguments and that
-  token, it writes, reads the record back and logs the change. The token is random, works
-  for one write and for 30 minutes, and is tied to the request and to the values the preview
-  showed. So a write cannot skip its preview, one approval cannot be replayed, and if the
-  values shown have changed in between a new preview is needed. Tokens die when the server
-  restarts.
-- **Audit.** Every write an MCP tool completes appends a line to `audit.jsonl` in the audit
-  directory, and so does an upload that fails. Before an update or a delete the record is
-  saved there as it was, codes included, because that copy is what you restore from. A PDF
-  that is replaced or deleted is copied there first. The files are mode 600 and the
-  directory is created mode 700; if you point `VAKA_AUDIT_DIR` at a directory of your own,
-  keep it private.
+  token, it writes, reads the result back and logs the change. The token is random, works
+  for one write and for 30 minutes, and a newer preview of the same thing (the same record,
+  door, alarm ...) retires it. It is tied to the request and to what the preview showed: for
+  an update the record's identity (name, email, tag and the like) and the previewed values;
+  for a delete the whole record; for a door its id, name, open time and the action; for an
+  alarm the alarm itself; for a backup the notes; for `vaka_raw` the method, path,
+  parameters and body; for the clock the difference shown (within 5 seconds), and it is
+  refused when this machine's clock jumped since the preview. Every preview and every result
+  names the profile and the controller. Tokens die when the server restarts.
+- **Sent once, never repeated.** A request that changes something goes out exactly once,
+  whatever its method (the GETs that make the controller act, such as `backup`, `event_ack`
+  or `command`, included). Its outcome is one of: accepted (a 2xx answer that reads as one),
+  refused (a 4xx answer: by the controller's own word nothing was done), not sent (no
+  connection could be made), or unknown: the connection was cut after the request left, or
+  the answer was a redirect, a server error, not JSON, or lacked what a done change carries
+  (a create without the new id). An unknown outcome is reported as "may or may not have
+  been applied", and the tool says to read the state back before trying again.
+- **Read back, and only call it done when it is.** After an accepted change the tool reads
+  the record or state and reports what it reads: DELETED only when the record is gone,
+  CREATED only with the new id and the record found, a door command EXECUTED only when the
+  controller's answer is for that door and the door state read afterwards agrees, the clock
+  SET only when the difference is gone. A failed read-back is reported as such, together
+  with the fact that the change was sent and accepted.
+- **Audit.** Before every request that changes something, from a tool or from the `vaka`
+  command, a line `sending` is written to `audit.jsonl` in the audit directory and synced
+  to disk; if it cannot be written, nothing is sent. Exactly one outcome line follows
+  (`accepted`, `refused`, `unknown`, `not_sent`), and the read-back adds its own. A
+  multi-step change that stops half-way (an upload, a file removal) writes what exists now.
+  Each line names the profile and the controller. Before an update or a delete the record
+  is saved there as it was, codes included, under a name of its own, because that copy is
+  what you restore from. A PDF that is replaced or deleted is copied there first. The files
+  are mode 600 and the directory is created mode 700; if you point `VAKA_AUDIT_DIR` at a
+  directory of your own, keep it private. Login hashes, the XSRF token and the values of
+  password-, PIN- or code-like parameters never appear in the log, a preview, a result or
+  an error.
 - **On https the certificate is always checked.** There is no switch to skip that.
 
 ## Tools
@@ -72,7 +107,7 @@ the MCP goes through a preview first, because this system opens real doors.
 | `vaka_files` | read | Files of the info centre and the playlist slots that show each |
 | `vaka_door_status` | read | Live state of one door or all: online, open, unlocked, alarm |
 | `vaka_alarms` | read | Alarms nobody has acknowledged yet |
-| `vaka_download_file` | read | Save a stored PDF into the download directory on the machine the server runs on |
+| `vaka_download_file` | local write | Save a stored PDF into the download directory on the machine the server runs on; changes nothing on the controller |
 | `vaka_update` | write | Change fields on one record of a table |
 | `vaka_create` | write | Create a record in a table (person, booking, playlist item ...) |
 | `vaka_delete` | write | Delete one record |
@@ -86,7 +121,13 @@ the MCP goes through a preview first, because this system opens real doors.
 | `vaka_ack_alarm` | write | Acknowledge one alarm |
 | `vaka_set_clock` | write | Set the controller's clock to this machine's clock |
 | `vaka_backup` | write | Make the controller write a backup and save the file into the download directory |
-| `vaka_raw` | both | Any call under `web_client/`. Table reads and the name lookups run at once, everything else is two-step |
+| `vaka_raw` | both | Any call under `web_client/`. Table reads, `check_logged_in`, `export_events` and the name lookups run at once; everything else is two-step, GETs included |
+
+Every tool carries MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`,
+`openWorldHint`) that say which of these it is, and every input schema is closed
+(`additionalProperties: false`): an argument the tool does not know is an error, not
+ignored. Booleans have to be JSON `true` or `false` and ids JSON integers; `"false"`, `0`,
+`3.0` or digits of another script are refused.
 
 ### What the admin can do and how far this gets
 
@@ -113,7 +154,9 @@ Some things the app does are actions, not records:
 `vaka_door_control` only works on doors that have remote control allowed in Vaka (the
 door's `allow_pc_remote_control`); the web app greys its button out on the others. It
 sends the command, then listens on the controller's websocket and reports what the
-controller answered: executed, or denied and why. "Never sent" above means what it says:
+controller answered (executed, or denied and why) and the door state it reads afterwards.
+An answer that names another door, or a state that contradicts the action, is reported as
+such, never as executed. "Never sent" above means what it says:
 the calls are copied from the web app's code and tested against a stand-in, and the first
 real use is the test.
 
@@ -123,7 +166,8 @@ Unit tests run against a stand-in server that speaks the same protocol (`tests/`
 means run against a real controller, an Axema B60 with Vaka 5.12.0001, on 2026-12-02 with
 the code of version 0.1.0; the download tool was run again with 0.1.1, events, bookings and
 the kept session with 0.1.2, the door, alarm and clock tools with 0.2.0, the backup with
-0.3.0.
+0.3.0. The guards of 0.4.0 (the switch, send-once, the audit lines, token binding, the
+read-back verdicts) are tested against the stand-in only.
 
 | Function | Unit tests | Live |
 |---|---|---|
@@ -153,6 +197,12 @@ the kept session with 0.1.2, the door, alarm and clock tools with 0.2.0, the bac
 | `vaka_set_door_code`, `vaka_set_person_pin`, `vaka_door_in_accessgroup` | yes | no: they change who gets through a real door |
 | `vaka_set_operator_password` | yes | no |
 | Preview token refused when made up, used twice, expired or when the previewed values changed | yes | made up and used twice: yes |
+| Token retired by a newer preview; bound to the record's identity, the door's name and open time, the alarm, the notes, the raw request | yes | no |
+| Changes switched off unless `VAKA_WRITES=1` stands in the settings file, read again before each send | yes | no |
+| A change sent once: no resend after a cut connection, a 401 or a 409; redirect, 5xx or garbage reported as unknown | yes | no |
+| Audit line before the send, one outcome line after, no send when the log cannot be written | yes | no |
+| Login hashes, XSRF token and code-like `vaka_raw` parameters kept out of errors, previews and the log | yes | no |
+| stdio loop: non-object lines, deep nesting, a call without id, unknown arguments, SIGTERM logs out | yes | no |
 | `vaka_door_status` and the websocket it reads | yes | yes: all doors answered |
 | `vaka_door_control`: the call, the controller's answer, refusal, silence | yes | no: never sent to a real door. Refusing a door without remote control: yes |
 | `vaka_alarms` | yes | yes (none to list) |
@@ -195,8 +245,9 @@ refuses to read it if anyone else can:
     VAKA_USER=agent@example.com
     VAKA_PASS=the operator's password
 
-A `VAKA_*` variable in the process environment overrides both files. All settings are
-listed in `settings.env.example`.
+Without a profile, a `VAKA_*` variable in the process environment overrides both files,
+except `VAKA_WRITES`, which counts only in the settings file. All settings are listed in
+`settings.env.example`.
 
 ### Several Vaka systems
 
@@ -217,7 +268,16 @@ Each server then has its own login, its own write log and record copies
 (`~/.local/state/axema-vaka/north/audit`) and its own downloads, and tells the agent which
 system it is. The agent sees two separate sets of tools, so a door command cannot reach the
 wrong customer's controller through a mistyped argument. From a shell:
-`vaka --profile north whoami`.
+`vaka --profile north whoami` (`--profile` may stand anywhere on the line).
+
+With a profile, everything that says which system and which login comes from that
+profile's folder and nowhere else: `VAKA_URL`, `VAKA_CONNECT_IP`, `VAKA_CA_FILE`,
+`VAKA_ALLOW_HTTP`, `VAKA_USER`, `VAKA_PASS`, `VAKA_AUDIT_DIR`, `VAKA_DOWNLOAD_DIR`,
+`VAKA_SETTINGS` and `VAKA_SECRETS` set in the environment are an error, not an override.
+The others (`VAKA_TZ`, `VAKA_LANG`, `VAKA_TIMEOUT`, `VAKA_SESSION_IDLE`) may still be set
+there. A profile whose folder does not exist is an error, `--profile` and `VAKA_PROFILE`
+naming two different profiles is an error, and the names `audit` and `downloads` are
+refused because the default profile keeps folders of those names.
 
 ### Where the controller is
 
@@ -237,6 +297,16 @@ wrong customer's controller through a mistyped argument. From a shell:
 Plain `http://` is refused unless `VAKA_ALLOW_HTTP=1` is set. Only a controller on the same
 machine (127.0.0.1, localhost) is exempt.
 
+### Switching changes on
+
+Reads work as soon as the two files exist. To let the server or the `vaka` command change
+anything, add this line to the settings file of that system:
+
+    VAKA_WRITES=1
+
+The file must not be writable by group or others (`chmod 600` or `644`). Taking the line
+out switches changes off again at the next request; no restart is needed.
+
 ## Use
 
 As an MCP server (stdio), for example in Claude Code:
@@ -252,7 +322,13 @@ From a shell:
     vaka whoami
     vaka get 'database/door'
     vaka put 'database/door' '{"id": 3, "name": "Cellar"}' --write
+    vaka get 'event_ack?event_id=900' --write
     vaka export-events ./events 13
+
+Every call that changes something needs `--write` on the line and `VAKA_WRITES=1` in the
+settings file, a GET of an action path such as `backup`, `event_ack` or `command` included.
+It is logged to the audit log like a tool's change and sent once. The command exits 0 when
+done, 1 on an error or a refusal, 2 on a usage error and 3 when the outcome is unknown.
 
 From Python:
 
@@ -274,8 +350,10 @@ sends, then send the same. It needs Node and `playwright-core`; setup is in the 
 - Tool arguments come from a model, so the server does not trust them: a table name has to
   be one of the real tables, a raw path a plain one, and a download lands in the download
   directory under a plain file name, never over an existing file.
-- The `vaka` command and the Python class are for people and scripts. Their only guard is
-  `--write`: no preview, no audit log.
+- The `vaka` command and the Python class are for people and scripts. They have no
+  preview, but they do have the switch, the audit log and send-once: the command also needs
+  `--write`, and every change through `Vaka.call`, `put`, `post`, `delete` or `change` is
+  logged before it is sent.
 - The two-step write makes sure a preview happened and that nothing changed since. Whether
   a person really approved it is up to the agent and the client it runs in: keep the write
   tools behind a permission prompt.
